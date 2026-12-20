@@ -8,6 +8,7 @@ import asyncio
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -25,6 +26,16 @@ CODE_SECONDS, CODE_TRIES = 300, 5
 CACHE_SECONDS = 600
 LABELS = {"movie": "Download", "movie-4k": "Download in 4K", "movie-ultra-quality": "Download 4K Remux"}
 UPGRADES = {"movie-4k": "Upgrade to 4K", "movie-ultra-quality": "Upgrade to 4K Remux"}
+
+
+def nearby(address):
+    """Only the home network, also if a router forwards the port by mistake. Docker's own network counts too."""
+    try:
+        ip = ipaddress.ip_address(address or "")
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_private or ip.is_loopback or ip.is_link_local
 
 
 def hashed(token):
@@ -129,6 +140,8 @@ class Api:
     def app(self):
         @web.middleware
         async def guard(request, handler):
+            if not nearby(request.remote):
+                return web.json_response({"error": "Only for the home network"}, status=403)
             if (request.path not in ("/v1/hello", "/v1/pair")
                     and not self.devices.allows(request.headers.get("Authorization", ""))):
                 return web.json_response({"error": "Not paired"}, status=401)

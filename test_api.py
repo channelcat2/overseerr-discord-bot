@@ -78,6 +78,12 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.client.request(method, path, headers=headers)).status, 401, path)
         self.assertEqual(self.ovs.posts, [])
 
+    def test_only_the_home_network(self):
+        for address in ("192.168.1.20", "10.0.0.5", "172.17.0.1", "127.0.0.1", "::1", "::ffff:192.168.1.20", "fe80::1"):
+            self.assertTrue(api.nearby(address), address)
+        for address in ("8.8.8.8", "::ffff:8.8.8.8", "2001:4860:4860::8888", "", None, "nonsense"):
+            self.assertFalse(api.nearby(address), address)
+
     async def test_pairing_over_the_api(self):
         code = self.devices.new_code()
         self.assertEqual((await self.client.post("/v1/pair", json={"code": "x"})).status, 403)
