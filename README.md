@@ -1,6 +1,8 @@
-# Overseerr Discord bot
+# Reelhound
 
-Request movies and shows in Discord through [Overseerr](https://overseerr.dev), and follow each request in one live message: searching, downloading with its progress and quality, in Plex.
+A Discord bot for [Overseerr](https://overseerr.dev).
+
+Request movies and shows in Discord through Overseerr, and follow each request in one live message: searching, downloading with its progress and quality, in Plex.
 
 - `/request movie`, `movie-4k`, `movie-ultra-quality` and `tv`, with suggestions as you type
 - Offers an upgrade for what is already in Plex, and the missing episodes of a show
@@ -20,7 +22,7 @@ Optional environment variables: `TV_UPGRADE_PROFILE` (default `HD-1080p`) and `M
 
 ## Connect an app
 
-Apps on your home network, such as [VibeCast](https://github.com/channelcat2/VibeCast), can browse, request and follow downloads through the bot. This is off until you set `API_PORT`, for example `30052`, and publish that port in Compose.
+Apps on your home network, such as [VibeCast](https://github.com/channelcat2/VibeCast), can browse, request and follow downloads through Reelhound. VibeCast finds it on the network by itself. This is off until you set `API_PORT`, for example `30052`, and publish that port in Compose.
 
 Then use `/pair` in Discord, which needs the Administrator permission, and enter the code in the app. The connection is encrypted, each app gets its own token, and `/unpair` disconnects them all. The app never sees the keys of Overseerr, Sonarr or Radarr. Keep the port inside your home network.
 
