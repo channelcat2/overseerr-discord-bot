@@ -186,6 +186,22 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.title(5))["progress"]["percent"], 0.75)
         self.assertIsNone((await self.title(6))["progress"])
 
+    async def test_recently_finished(self):
+        now = int(time.time())
+        t = self.state["tracked"]
+        t["80"] = {"media_type": "movie", "tmdb_id": 7, "title": "Old", "done_at": now - 3600, "ended": "available", "mentions": []}
+        t["81"] = {"media_type": "tv", "tmdb_id": 8, "title": "New", "done_at": now - 60, "ended": "available", "mentions": [],
+                   "file_quality": "4K"}
+        t["82"] = {"media_type": "movie", "tmdb_id": 9, "title": "Declined", "done_at": now, "ended": "declined", "mentions": []}
+        t["83"] = {"media_type": "movie", "tmdb_id": 10, "title": "Long ago", "done_at": now - 30 * 86400, "ended": "available",
+                   "mentions": []}
+        t["84"] = {"media_type": "movie", "tmdb_id": 11, "title": "Asked", "done_at": now - 120, "mentions": [], "created": now}
+        self.ovs.request = lambda rid: {"status": 2, "media": {"mediaType": "movie", "status": 5}}
+        self.ovs.live_downloads = lambda media, is4k: []
+        r = (await (await self.client.get("/v1/progress", headers=self.auth)).json())["recent"]
+        self.assertEqual([(x["title"], x["quality"]) for x in r], [("New", "4K"), ("Asked", None), ("Old", None)])
+        self.assertEqual(t["84"]["ended"], "available")  # asked once, then kept
+
     async def test_certificate_encrypts_and_is_kept(self):
         path = os.path.join(self.dir.name, "api.pem")
         context = api.certificate(path)

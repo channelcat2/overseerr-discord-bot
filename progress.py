@@ -595,7 +595,7 @@ def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
 
     if track["message_id"] is None:
         if stage["stage"] in ("available", "removed", "abandoned"):
-            track["done_at"] = now  # finished before we ever spoke up
+            track["done_at"], track["ended"] = now, stage["stage"]  # finished before we ever spoke up
             return
         if not track["mentions"] and now - track["created"] < MENTION_WAIT_SECONDS:
             return
@@ -617,7 +617,7 @@ def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
                 final = True
 
     if final:
-        track["done_at"] = now
+        track["done_at"], track["ended"] = now, stage["stage"]
 
 
 # The bot thread and the poll loop both change the state; hold this around any change.

@@ -408,5 +408,34 @@ class Api:
                         "quality": track.get("release_quality") or track.get("wanted_quality")})
         return out
 
+    def finished(self, ctx, now=None):
+        """What came into Plex in the last days, newest first. Older records, from before "ended" was kept, are asked once."""
+        now = now or int(time.time())
+        with p.STATE_LOCK:
+            done = [(rid, dict(t)) for rid, t in self.state["tracked"].items()
+                    if t.get("done_at") and now - t["done_at"] < p.KEEP_DONE_DAYS * 86400]
+        out = []
+        for rid, track in sorted(done, key=lambda x: -x[1]["done_at"]):
+            ended = track.get("ended")
+            if ended is None:
+                try:
+                    _, stage = p.stage_of(rid, track, {}, now, ctx.overseerr)
+                except (p.HttpError, OSError) as e:
+                    log.warning("progress of %s failed: %s", rid, e)
+                    continue
+                ended = stage["stage"]
+                with p.STATE_LOCK:
+                    if rid in self.state["tracked"]:
+                        self.state["tracked"][rid]["ended"] = ended
+            if ended != "available" or any((o["type"], o["id"]) == (track["media_type"], track["tmdb_id"]) for o in out):
+                continue
+            out.append({"type": track["media_type"], "id": track["tmdb_id"], "title": track["title"],
+                        "year": track.get("year") or "", "poster": track.get("poster"), "stage": "available",
+                        "quality": track.get("file_quality") or track.get("release_quality") or track.get("wanted_quality"),
+                        "at": track["done_at"]})
+        return out[:20]
+
     async def progress(self, request):
-        return web.json_response({"items": await asyncio.to_thread(self.active, p.Context())})
+        ctx = p.Context()
+        items = await asyncio.to_thread(self.active, ctx)
+        return web.json_response({"items": items, "recent": await asyncio.to_thread(self.finished, ctx)})
