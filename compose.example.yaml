@@ -1,0 +1,7 @@
+services:
+  overseerr-discord-bot:
+    build: .
+    user: "1000:1000" # must be able to read and write ./config
+    restart: unless-stopped
+    volumes:
+      - ./config:/config

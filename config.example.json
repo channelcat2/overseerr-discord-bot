@@ -1,0 +1,8 @@
+{
+  "discord": { "bot_token": "", "channel_id": "" },
+  "overseerr": { "url": "http://overseerr:5055", "api_key": "" },
+  "movie_commands": {
+    "movie": { "is_4k": false, "server_id": 0, "profile_id": 1, "root_folder": null },
+    "movie-4k": { "is_4k": true, "server_id": 1, "profile_id": 1, "root_folder": null }
+  }
+}
