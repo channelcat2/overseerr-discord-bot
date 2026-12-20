@@ -102,6 +102,51 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.devices.pair("wrong", "a"))
         self.assertIsNone(self.devices.pair(code, "a"))
 
+    async def test_code_ends_in_digits_of_the_certificate(self):
+        self.devices.check = "4321"
+        code = self.devices.new_code()
+        self.assertEqual((len(code), code[8:]), (12, "4321"))
+        self.assertIsNone(self.devices.pair(code[:8] + "0000", "a"), "a bot with another certificate")
+        code = self.devices.new_code()
+        self.assertIsNotNone(self.devices.pair(f"{code[:4]} {code[4:8]} {code[8:]}", "a"))
+        code = self.devices.new_code()
+        self.assertIsNotNone(self.devices.pair(code[:8], "older app"), "apps from before send only the secret part")
+
+    def test_check_digits_are_those_of_the_certificate_the_app_sees(self):
+        path = os.path.join(self.dir.name, "api.pem")
+        api.certificate(path)
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding
+        import hashlib
+        with open(path, "rb") as f:
+            der = x509.load_pem_x509_certificate(f.read()).public_bytes(Encoding.DER)
+        self.assertEqual(api.check_digits(path), f"{int.from_bytes(hashlib.sha256(der).digest()[:4], 'big') % 10000:04}")
+
+    async def test_wrong_codes_stop_an_address_from_pairing_for_a_while(self):
+        for _ in range(api.FAIL_LIMIT):
+            self.devices.new_code()
+            self.assertEqual((await self.client.post("/v1/pair", json={"code": "00000000"})).status, 403)
+        code = self.devices.new_code()
+        self.assertEqual((await self.client.post("/v1/pair", json={"code": code})).status, 429)
+        self.assertEqual((await self.client.get("/v1/home", headers=self.auth)).status, 200, "paired apps go on")
+        link = api.Api(bot, self.state, self.devices)
+        link.fail("1.2.3.4", now=1000)
+        self.assertFalse(link.locked("1.2.3.4", now=1000 + api.FAIL_SECONDS))
+
+    async def test_outside_the_home_only_when_asked(self):
+        home = api.Api(bot, self.state, self.devices)
+        anywhere = api.Api(bot, self.state, self.devices, anywhere=True, public=["reelhound.example.com:30052", ""])
+        for link, status in ((home, 403), (anywhere, 200)):
+            client = TestClient(TestServer(link.app()))
+            await client.start_server()
+            with mock.patch.object(api, "nearby", return_value=False):
+                self.assertEqual((await client.get("/v1/hello")).status, status)
+                if status == 200:
+                    info = await (await client.get("/v1/info", headers=self.auth)).json()
+                    self.assertEqual(info, {"addresses": ["reelhound.example.com:30052"]})
+                    self.assertEqual((await client.get("/v1/info")).status, 401)
+            await client.close()
+
     async def test_unpair(self):
         self.devices.forget_all()
         self.assertEqual((await self.client.get("/v1/home", headers=self.auth)).status, 401)
@@ -157,7 +202,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         trusted.check_hostname = False
         url = f"https://127.0.0.1:{runner.addresses[0][1]}/v1/hello"
         async with ClientSession(connector=TCPConnector(ssl=trusted)) as s, s.get(url) as r:
-            self.assertEqual((await r.json())["api"], 1)
+            self.assertEqual((await r.json())["api"], 2)
 
 
 class PairCommandTests(unittest.IsolatedAsyncioTestCase):

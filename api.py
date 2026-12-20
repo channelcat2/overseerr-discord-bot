@@ -1,8 +1,10 @@
-"""A small API that lets an app on the home network, such as VibeCast, browse, request and follow downloads.
+"""A small API that lets an app such as VibeCast browse, request and follow downloads.
 
-Off unless API_PORT is set. Always encrypted, with a certificate made on first use that the app remembers from
-pairing. An app pairs once with a code that /pair shows in Discord, and gets a token of its own. The keys of
-Overseerr, Sonarr and Radarr never leave the bot.
+Off unless API_PORT is set. Only the home network may use it, unless API_ACCESS=anywhere. Always encrypted, with a
+certificate made on first use. An app pairs once with the code that /pair shows in Discord, and gets a token of its own.
+The last four digits of that code come from the certificate, so the app knows it found this bot and nothing in between
+before it sends the rest. Wrong codes from one address soon stop it from pairing for a while; tokens are too long to guess.
+The keys of Overseerr, Sonarr and Radarr never leave the bot.
 """
 import asyncio
 import datetime
@@ -23,6 +25,7 @@ import progress as p
 
 log = logging.getLogger("api")
 CODE_SECONDS, CODE_TRIES = 300, 5
+FAIL_LIMIT, FAIL_SECONDS = 10, 900  # wrong codes from one address before it may not pair for a while, and how long
 CACHE_SECONDS = 600
 LABELS = {"movie": "Download", "movie-4k": "Download in 4K", "movie-ultra-quality": "Download 4K Remux"}
 UPGRADES = {"movie-4k": "Upgrade to 4K", "movie-ultra-quality": "Upgrade to 4K Remux"}
@@ -51,6 +54,8 @@ class Devices:
         except FileNotFoundError:
             self.known = {}
         self.code = None  # (code, expires, tries left)
+        self.check = ""  # four digits from the certificate, see check_digits
+
 
     def save(self):
         with os.fdopen(os.open(self.path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -58,18 +63,23 @@ class Devices:
         os.replace(self.path + ".tmp", self.path)
 
     def new_code(self, now=None):
+        """The code to show: eight digits that are secret, then the four of the certificate."""
         code = f"{secrets.randbelow(10 ** 8):08}"
         self.code = (code, (now or time.time()) + CODE_SECONDS, CODE_TRIES)
-        return code
+        return code + self.check
 
     def pair(self, code, name, now=None):
-        """A token for the app, or None. A code works once, for a short time and a few tries."""
+        """A token for the app, or None. A code works once, for a short time and a few tries.
+        Apps that know about the certificate's digits send all of them, older ones only the secret eight."""
         if not self.code:
             return None
         right, expires, tries = self.code
         if (now or time.time()) > expires:
             self.code = None
             return None
+        code = "".join(c for c in code if c.isdigit())
+        if len(code) == 12 and code[8:] == self.check:
+            code = code[:8]
         if not hmac.compare_digest(right.encode(), code.encode()):
             self.code = (right, expires, tries - 1) if tries > 1 else None
             return None
@@ -87,6 +97,16 @@ class Devices:
         count, self.known = len(self.known), {}
         self.save()
         return count
+
+
+def check_digits(path):
+    """Four digits from the SHA-256 of the certificate, the same that the app sees when it connects."""
+    import base64
+    with open(path) as f:
+        pem = f.read()
+    body = pem[pem.index("-----BEGIN CERTIFICATE-----"):pem.index("-----END CERTIFICATE-----")]
+    der = base64.b64decode("".join(body.splitlines()[1:]))
+    return f"{int.from_bytes(hashlib.sha256(der).digest()[:4], 'big') % 10000:04}"
 
 
 def certificate(path):
@@ -131,17 +151,23 @@ def listed(r, genres):
 
 
 class Api:
-    def __init__(self, bot, state, devices):
-        """bot: the bot module, whose decisions and actions are the same for Discord and for apps."""
+    def __init__(self, bot, state, devices, anywhere=False, public=()):
+        """bot: the bot module, whose decisions and actions are the same for Discord and for apps.
+        anywhere: answer apps outside the home network too. public: where they reach it from outside, such as
+        "reelhound.example.com:30052", which a paired app is told so it can still connect away from home."""
         self.bot, self.state, self.devices = bot, state, devices
+        self.anywhere, self.public = anywhere, [a for a in public if a]
+        self.failed = {}  # address: times of wrong codes
         self.cache = {}
         self.busy = {}
 
     def app(self):
         @web.middleware
         async def guard(request, handler):
-            if not nearby(request.remote):
+            if not self.anywhere and not nearby(request.remote):
                 return web.json_response({"error": "Only for the home network"}, status=403)
+            if request.path == "/v1/pair" and self.locked(request.remote):
+                return web.json_response({"error": "Too many wrong codes. Try again later."}, status=429)
             if (request.path not in ("/v1/hello", "/v1/pair")
                     and not self.devices.allows(request.headers.get("Authorization", ""))):
                 return web.json_response({"error": "Not paired"}, status=401)
@@ -156,7 +182,7 @@ class Api:
             web.get("/v1/hello", self.hello), web.post("/v1/pair", self.pair), web.get("/v1/home", self.home),
             web.post("/v1/recommend", self.recommend), web.get("/v1/progress", self.progress),
             web.get(r"/v1/title/{type:movie|tv}/{id:\d+}", self.title),
-            web.post(r"/v1/title/{type:movie|tv}/{id:\d+}", self.act),
+            web.post(r"/v1/title/{type:movie|tv}/{id:\d+}", self.act), web.get("/v1/info", self.info),
         ])
         return app
 
@@ -168,16 +194,33 @@ class Api:
 
     # ---- Pairing ----
 
+    def fail(self, address, now=None):
+        now = now or time.time()
+        self.failed[address] = [t for t in self.failed.get(address, []) if now - t < FAIL_SECONDS] + [now]
+        if len(self.failed) > 1000:  # forget the oldest addresses, so the list can't grow without end
+            for gone in sorted(self.failed, key=lambda a: self.failed[a][-1])[:500]:
+                del self.failed[gone]
+
+    def locked(self, address, now=None):
+        now = now or time.time()
+        return sum(now - t < FAIL_SECONDS for t in self.failed.get(address, [])) >= FAIL_LIMIT
+
     async def hello(self, request):
-        return web.json_response({"name": "overseerr-discord-bot", "api": 1})
+        # The name stays as it was, which apps already look for.
+        return web.json_response({"name": "overseerr-discord-bot", "product": "Reelhound", "api": 2})
+
+    async def info(self, request):
+        """Where a paired app can reach the bot from outside the home network."""
+        return web.json_response({"addresses": self.public if self.anywhere else []})
 
     async def pair(self, request):
         body = await self.body(request)
         token = self.devices.pair(str(body.get("code") or ""), str(body.get("name") or "App"))
         if not token:
+            self.fail(request.remote)
             return web.json_response({"error": "Wrong or expired code"}, status=403)
         log.info("paired with a new app")
-        return web.json_response({"token": token})
+        return web.json_response({"token": token, "addresses": self.public if self.anywhere else []})
 
     @staticmethod
     async def body(request):

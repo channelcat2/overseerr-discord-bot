@@ -22,9 +22,23 @@ Optional environment variables: `TV_UPGRADE_PROFILE` (default `HD-1080p`) and `M
 
 ## Connect an app
 
-Apps on your home network, such as [VibeCast](https://github.com/channelcat2/VibeCast), can browse, request and follow downloads through Reelhound. VibeCast finds it on the network by itself. This is off until you set `API_PORT`, for example `30052`, and publish that port in Compose.
+Apps such as [VibeCast](https://github.com/channelcat2/VibeCast) can browse, request and follow downloads through Reelhound.
 
-Then use `/pair` in Discord, which needs the Administrator permission, and enter the code in the app. The connection is encrypted, each app gets its own token, and `/unpair` disconnects them all. The app never sees the keys of Overseerr, Sonarr or Radarr. Keep the port inside your home network.
+1. Set `API_PORT`, for example `30052`, and publish that port in Compose.
+2. In Discord, use `/pair`. It needs the Administrator permission.
+3. In the app, choose to connect Reelhound and enter the 12-digit code.
+
+You don't type an address. VibeCast looks for Reelhound next to your Plex server and on the home network, also through a VPN, and the code tells it which one it found. The last four digits come from Reelhound's own certificate, so the app knows it is talking to your Reelhound and nothing in between before it sends the rest. After that, every app has a token of its own, and `/unpair` disconnects them all. Apps never see the keys of Overseerr, Sonarr or Radarr.
+
+### From outside the home network
+
+By default Reelhound only answers the home network. To use it from anywhere without a VPN:
+
+1. Forward TCP port `API_PORT` on your router to Reelhound, as you may have done for Plex. Forward it as it is: a reverse proxy that puts its own certificate in front breaks the check above.
+2. Set `API_ACCESS=anywhere`.
+3. Optionally set `PUBLIC_ADDRESS` to how it is reached from outside, such as `reelhound.example.com:30052`. Paired apps then use it when they are away.
+
+When Reelhound runs on the same computer as Plex, VibeCast also tries the address Plex has outside the home, so nothing has to be typed there either. Wrong codes stop an address from pairing for 15 minutes after 10 tries, and every code works once, for 5 minutes and 5 tries.
 
 ## Test
 

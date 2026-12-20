@@ -25,6 +25,8 @@ MOVIE_1080_PROFILE = os.environ.get("MOVIE_1080_PROFILE", "HD")
 SWEEP_MINUTES = float(os.environ.get("SWEEP_MINUTES", "10"))  # how often to clear junk grabs from Sonarr's queue
 MISSING_GRACE_HOURS =float(os.environ.get("MISSING_GRACE_HOURS", "24"))  # a just-aired episode isn't "missing" yet
 API_PORT = int(os.environ.get("API_PORT") or 0)  # 0 is off, see api.py
+API_ACCESS = os.environ.get("API_ACCESS", "home")  # "anywhere" also answers apps outside the home network
+PUBLIC_ADDRESS = os.environ.get("PUBLIC_ADDRESS", "")  # such as reelhound.example.com:30052, told to paired apps
 DATA_DIR = os.path.dirname(config.CONFIG_PATH)
 AVAILABLE, PARTIAL = p.MEDIA_AVAILABLE, p.MEDIA_PARTIAL
 PENDING, PROCESSING = 2, 3  # Overseerr media status
@@ -190,7 +192,9 @@ class Bot(discord.Client):
     async def setup_hook(self):
         self.loop.create_task(self.poller())
         if self.api:
-            await self.api.start(API_PORT, api.certificate(os.path.join(DATA_DIR, "api.pem")))
+            context = api.certificate(os.path.join(DATA_DIR, "api.pem"))
+            self.api.devices.check = api.check_digits(os.path.join(DATA_DIR, "api.pem"))
+            await self.api.start(API_PORT, context)
 
     async def on_ready(self):
         for guild in self.guilds:
@@ -792,8 +796,11 @@ async def pair(interaction: discord.Interaction):
     if not may_pair(interaction):
         return await say(interaction, "Only an administrator of this server can connect an app.")
     code = interaction.client.api.devices.new_code()
-    await say(interaction, f"Enter this code in the app within 5 minutes: **{code[:4]} {code[4:]}**\n"
-                           "It works once. Don't share it.")
+    where = ("The app finds Reelhound on the home network, or through a VPN to it."
+             if not interaction.client.api.anywhere else
+             f"The app finds Reelhound on the home network, or from anywhere at {PUBLIC_ADDRESS or 'your public address'}.")
+    await say(interaction, f"Enter this code in the app within 5 minutes: **{code[:4]} {code[4:8]} {code[8:]}**\n"
+                           f"It works once. Don't share it. {where}")
 
 
 @app_commands.command(name="unpair", description="Disconnect every connected app")
@@ -814,7 +821,8 @@ def main():
     state = p.load_state()
     link = None
     if API_PORT:
-        link = api.Api(sys.modules[__name__], state, api.Devices(os.path.join(DATA_DIR, "devices.json")))
+        link = api.Api(sys.modules[__name__], state, api.Devices(os.path.join(DATA_DIR, "devices.json")),
+                       anywhere=API_ACCESS == "anywhere", public=[PUBLIC_ADDRESS])
     bot = Bot(state, link)
     for command in (request, issue, help_command, ping) + ((pair, unpair) if link else ()):
         bot.tree.add_command(command)
