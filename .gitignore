@@ -7,3 +7,5 @@ deps/
 venv/
 *.bak*
 *.pre-*
+devices.json*
+*.pem*

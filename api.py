@@ -1,0 +1,349 @@
+"""A small API that lets an app on the home network, such as VibeCast, browse, request and follow downloads.
+
+Off unless API_PORT is set. Always encrypted, with a certificate made on first use that the app remembers from
+pairing. An app pairs once with a code that /pair shows in Discord, and gets a token of its own. The keys of
+Overseerr, Sonarr and Radarr never leave the bot.
+"""
+import asyncio
+import datetime
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import ssl
+import time
+import urllib.parse
+
+from aiohttp import web
+
+import progress as p
+
+log = logging.getLogger("api")
+CODE_SECONDS, CODE_TRIES = 300, 5
+CACHE_SECONDS = 600
+LABELS = {"movie": "Download", "movie-4k": "Download in 4K", "movie-ultra-quality": "Download 4K Remux"}
+UPGRADES = {"movie-4k": "Upgrade to 4K", "movie-ultra-quality": "Upgrade to 4K Remux"}
+
+
+def hashed(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class Devices:
+    """The apps that were paired. Only hashes of their tokens are kept."""
+    def __init__(self, path):
+        self.path = path
+        try:
+            self.known = p.read_json(path)
+        except FileNotFoundError:
+            self.known = {}
+        self.code = None  # (code, expires, tries left)
+
+    def save(self):
+        with os.fdopen(os.open(self.path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(self.known, f, indent=1)
+        os.replace(self.path + ".tmp", self.path)
+
+    def new_code(self, now=None):
+        code = f"{secrets.randbelow(10 ** 8):08}"
+        self.code = (code, (now or time.time()) + CODE_SECONDS, CODE_TRIES)
+        return code
+
+    def pair(self, code, name, now=None):
+        """A token for the app, or None. A code works once, for a short time and a few tries."""
+        if not self.code:
+            return None
+        right, expires, tries = self.code
+        if (now or time.time()) > expires:
+            self.code = None
+            return None
+        if not hmac.compare_digest(right.encode(), code.encode()):
+            self.code = (right, expires, tries - 1) if tries > 1 else None
+            return None
+        self.code = None
+        token = secrets.token_urlsafe(32)
+        self.known[hashed(token)] = {"name": name[:60], "paired": int(now or time.time())}
+        self.save()
+        return token
+
+    def allows(self, header):
+        scheme, _, token = header.partition(" ")
+        return scheme == "Bearer" and hashed(token) in self.known
+
+    def forget_all(self):
+        count, self.known = len(self.known), {}
+        self.save()
+        return count
+
+
+def certificate(path):
+    """An ssl context with the bot's own certificate, made the first time."""
+    if not os.path.exists(path):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "overseerr-discord-bot")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=365 * 20)).sign(key, hashes.SHA256()))
+        with os.fdopen(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption()))
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        os.replace(path + ".tmp", path)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(path)
+    return context
+
+
+def state_of(media):
+    """'available', 'partial', 'requested' or 'none', the best of the HD and the 4K copy."""
+    found = {(media or {}).get(k) for k in ("status", "status4k")}
+    return ("available" if p.MEDIA_AVAILABLE in found else "partial" if p.MEDIA_PARTIAL in found
+            else "requested" if found & {2, 3} else "none")
+
+
+def listed(r, genres):
+    """A title as the app shows it, from one of Overseerr's results."""
+    media = r.get("mediaInfo") or {}
+    date = r.get("releaseDate") or r.get("firstAirDate") or ""
+    names = [g["name"] for g in r.get("genres") or []] or [genres[i] for i in r.get("genreIds") or [] if i in genres]
+    return {"type": r["mediaType"], "id": r["id"], "title": r.get("title") or r.get("name") or "", "year": date[:4],
+            "overview": r.get("overview") or "", "poster": r.get("posterPath"), "backdrop": r.get("backdropPath"),
+            "rating": round(r.get("voteAverage") or 0, 1), "genres": names[:3], "state": state_of(media),
+            "plexKey": media.get("ratingKey") or media.get("ratingKey4k")}
+
+
+class Api:
+    def __init__(self, bot, state, devices):
+        """bot: the bot module, whose decisions and actions are the same for Discord and for apps."""
+        self.bot, self.state, self.devices = bot, state, devices
+        self.cache = {}
+        self.busy = {}
+
+    def app(self):
+        @web.middleware
+        async def guard(request, handler):
+            if (request.path not in ("/v1/hello", "/v1/pair")
+                    and not self.devices.allows(request.headers.get("Authorization", ""))):
+                return web.json_response({"error": "Not paired"}, status=401)
+            try:
+                return await handler(request)
+            except (p.HttpError, OSError) as e:
+                log.warning("%s failed: %s", request.path, e)
+                return web.json_response({"error": "Overseerr, Sonarr or Radarr did not answer as expected"}, status=502)
+
+        app = web.Application(middlewares=[guard], client_max_size=64 * 1024)
+        app.add_routes([
+            web.get("/v1/hello", self.hello), web.post("/v1/pair", self.pair), web.get("/v1/home", self.home),
+            web.post("/v1/recommend", self.recommend), web.get("/v1/progress", self.progress),
+            web.get(r"/v1/title/{type:movie|tv}/{id:\d+}", self.title),
+            web.post(r"/v1/title/{type:movie|tv}/{id:\d+}", self.act),
+        ])
+        return app
+
+    async def start(self, port, context):
+        runner = web.AppRunner(self.app(), access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, port=port, ssl_context=context).start()
+        log.info("listening on port %s, %d paired", port, len(self.devices.known))
+
+    # ---- Pairing ----
+
+    async def hello(self, request):
+        return web.json_response({"name": "overseerr-discord-bot", "api": 1})
+
+    async def pair(self, request):
+        body = await self.body(request)
+        token = self.devices.pair(str(body.get("code") or ""), str(body.get("name") or "App"))
+        if not token:
+            return web.json_response({"error": "Wrong or expired code"}, status=403)
+        log.info("paired with a new app")
+        return web.json_response({"token": token})
+
+    @staticmethod
+    async def body(request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest()
+        return body
+
+    # ---- Browsing ----
+
+    async def get(self, path, keep=CACHE_SECONDS):
+        """From Overseerr, kept for a while: these pages are the same for everyone and change slowly."""
+        known = self.cache.get(path)
+        if known and time.time() - known[0] < keep:
+            return known[1]
+        if len(self.cache) > 500:
+            self.cache.clear()
+        answer = await asyncio.to_thread(lambda: p.Context().overseerr.get(path))
+        self.cache[path] = (time.time(), answer)
+        return answer
+
+    async def genres(self):
+        both = await asyncio.gather(self.get("/genres/movie", 86400), self.get("/genres/tv", 86400))
+        return {g["id"]: g["name"] for side in both for g in side}
+
+    async def home(self, request):
+        today = datetime.date.today()
+        since = (today - datetime.timedelta(days=120)).isoformat()
+        rows = [("trending", "Trending", "/discover/trending?page=1"),
+                ("movies", "New movies", f"/discover/movies?page=1&primaryReleaseDateGte={since}&primaryReleaseDateLte={today}"),
+                ("shows", "New shows", f"/discover/tv?page=1&firstAirDateGte={since}&firstAirDateLte={today}"),
+                ("soon", "Coming soon", "/discover/movies/upcoming?page=1")]
+        genres, plex, *pages = await asyncio.gather(self.genres(), self.get("/settings/plex", 86400),
+                                                    *(self.get(path) for _, _, path in rows))
+        return web.json_response({"plexServer": plex.get("machineId"), "rows": [
+            {"id": i, "title": title,
+             "items": [listed(r, genres) for r in page["results"] if r.get("mediaType") in ("movie", "tv")]}
+            for (i, title, _), page in zip(rows, pages)]})
+
+    async def find(self, seed):
+        """(type, TMDB id) of a seed, or None. One of another service only has a title, which must match exactly."""
+        kind, number = seed.get("type"), seed.get("id")
+        if kind in ("movie", "tv") and isinstance(number, int):
+            return kind, number
+        name = str(seed.get("title") or "")[:200].strip()
+        if not name:
+            return None
+        found = (await self.get("/search?page=1&query=" + urllib.parse.quote(name, safe=""), 86400))["results"]
+        return next(((r["mediaType"], r["id"]) for r in found if r.get("mediaType") in ("movie", "tv")
+                     and (r.get("title") or r.get("name") or "").casefold() == name.casefold()), None)
+
+    async def recommend(self, request):
+        """What goes with the titles that were watched. Each is {type, id} from TMDB, or a {title} of another service."""
+        seeds = (await self.body(request)).get("seeds")
+        seeds = [s for s in seeds if isinstance(s, dict)][:16] if isinstance(seeds, list) else []
+        limit = asyncio.Semaphore(4)
+
+        async def like(seed):
+            async with limit:
+                try:
+                    key = await self.find(seed)
+                    return (key, (await self.get(f"/{key[0]}/{key[1]}/recommendations?page=1", 3600))["results"]) if key else (None, [])
+                except p.HttpError:
+                    return None, []  # one title that Overseerr does not know spoils nothing
+
+        answers = await asyncio.gather(*(like(s) for s in seeds))
+        seen, score, best = {key for key, _ in answers}, {}, {}
+        for _, results in answers:
+            for place, r in enumerate(results):
+                key = (r.get("mediaType"), r.get("id"))
+                if key in seen or key[0] not in ("movie", "tv") or state_of(r.get("mediaInfo")) in ("available", "partial"):
+                    continue
+                score[key] = score.get(key, 0) + 1 / (1 + place / 10) + (r.get("voteAverage") or 0) / 20
+                best[key] = r
+        genres = await self.genres()
+        top = sorted(score, key=score.get, reverse=True)[:30]
+        return web.json_response({"items": [listed(best[k], genres) for k in top]})
+
+    # ---- One title ----
+
+    def look(self, ctx, kind, number):
+        """(Overseerr's details, {option id: label}, state) - what can be done with a title now."""
+        bot = self.bot
+        details = ctx.overseerr.get(f"/{kind}/{number}")
+        media = details.get("mediaInfo") or {}
+        options = {}
+        if kind == "movie":
+            commands = ctx.settings["movie_commands"]
+            action = bot.movie_action(media, False)
+            if action == "request":
+                options = {n: LABELS.get(n, n) for n in commands}
+            elif action == "offer-upgrade":
+                try:
+                    found = ctx.overseerr.movie_file(media, False)
+                except (p.HttpError, OSError):
+                    found = None
+                if bot.wants_1080_offer(found):
+                    options["1080p"] = "Upgrade to 1080p"
+                options.update({n: UPGRADES.get(n, n) for n, c in commands.items() if c["is_4k"]})
+        else:
+            action, seasons = bot.tv_action(details)
+            if action == "request":
+                real = [s for s in details.get("seasons") or [] if s.get("seasonNumber", 0) > 0]
+                options["tv"] = "Download" if len(seasons) == len(real) else "Download " + p.season_label(seasons).lower()
+            elif bot.find_gaps(ctx, details)[0]:
+                options["missing"] = "Get missing episodes"
+            if action != "request" and bot.upgrade_on_offer(ctx, details):
+                options["upgrade"] = "Upgrade to " + bot.TV_UPGRADE_PROFILE
+        state = state_of(media)
+        if state == "requested" and bot.is_stale(media):
+            state = "none"
+        return details, options, state
+
+    async def title(self, request):
+        kind, number = request.match_info["type"], int(request.match_info["id"])
+        ctx = p.Context()
+        details, options, state = await asyncio.to_thread(self.look, ctx, kind, number)
+        answer = listed({**details, "mediaType": kind}, {})
+        active = await asyncio.to_thread(self.active, ctx, (kind, number))
+        answer.update(state=state, options=[{"id": i, "label": label} for i, label in options.items()],
+                      tagline=details.get("tagline") or "", minutes=details.get("runtime") or 0,
+                      seasons=details.get("numberOfSeasons") or 0, progress=active[0] if active else None)
+        return web.json_response(answer)
+
+    async def act(self, request):
+        kind, number = request.match_info["type"], int(request.match_info["id"])
+        option = (await self.body(request)).get("option")
+        # One at a time for each title, so that a second press does not order it twice.
+        async with self.busy.setdefault((kind, number), asyncio.Lock()):
+            ctx = p.Context()
+            details, options, _ = await asyncio.to_thread(self.look, ctx, kind, number)
+            if option not in options:
+                return web.json_response({"error": "That is no longer on offer"}, status=409)
+            await asyncio.to_thread(self.run, ctx, kind, number, option, details)
+            log.info("app asked for %s of %s %s", option, kind, number)
+            if option == "tv":
+                self.bot.follow_up(ctx, details, self.bot.tv_action(details)[1])
+        return web.json_response({"ok": True})
+
+    def run(self, ctx, kind, number, option, details):
+        bot, media = self.bot, details.get("mediaInfo")
+        if option == "1080p":
+            have = ctx.overseerr.movie_file(media, False)[0]
+            p.track_upgrade(self.state, ctx, bot.radarr_upgrade(ctx, number, media, have, None))
+        elif kind == "movie":
+            if req := bot.submit_movie(ctx, number, ctx.settings["movie_commands"][option]):
+                p.track_now(self.state, ctx, req, [])
+        elif option == "tv":
+            if req := bot.submit_tv(ctx, number, bot.tv_action(details)[1], media):
+                p.track_now(self.state, ctx, req, [])
+        elif option == "missing":
+            bot.fetch_missing(ctx, details)
+        elif option == "upgrade":
+            bot.sonarr_upgrade(ctx, details)
+
+    # ---- Progress ----
+
+    def active(self, ctx, only=None):
+        """Where every open request stands now, or those of one title."""
+        with p.STATE_LOCK:
+            tracked = [(rid, dict(t)) for rid, t in self.state["tracked"].items()
+                       if not t["done_at"] and only in (None, (t["media_type"], t["tmdb_id"]))]
+        out = []
+        for rid, track in tracked:
+            try:
+                _, stage = p.stage_of(rid, track, {}, int(time.time()), ctx.overseerr)
+            except (p.HttpError, OSError) as e:
+                log.warning("progress of %s failed: %s", rid, e)
+                continue
+            if stage["stage"] in p.FINAL_STAGES:
+                continue
+            out.append({"type": track["media_type"], "id": track["tmdb_id"], "title": track["title"],
+                        "year": track.get("year") or "", "poster": track.get("poster"), "stage": stage["stage"],
+                        "queue": stage.get("queue_state"), "percent": stage.get("percent"), "eta": stage.get("eta"),
+                        "quality": track.get("release_quality") or track.get("wanted_quality")})
+        return out
+
+    async def progress(self, request):
+        return web.json_response({"items": await asyncio.to_thread(self.active, p.Context())})

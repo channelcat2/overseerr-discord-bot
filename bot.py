@@ -16,12 +16,16 @@ import time
 import discord
 from discord import app_commands
 
+import api
+import config
 import progress as p
 
 TV_UPGRADE_PROFILE = os.environ.get("TV_UPGRADE_PROFILE", "HD-1080p")
 MOVIE_1080_PROFILE = os.environ.get("MOVIE_1080_PROFILE", "HD")
 SWEEP_MINUTES = float(os.environ.get("SWEEP_MINUTES", "10"))  # how often to clear junk grabs from Sonarr's queue
 MISSING_GRACE_HOURS =float(os.environ.get("MISSING_GRACE_HOURS", "24"))  # a just-aired episode isn't "missing" yet
+API_PORT = int(os.environ.get("API_PORT") or 0)  # 0 is off, see api.py
+DATA_DIR = os.path.dirname(config.CONFIG_PATH)
 AVAILABLE, PARTIAL = p.MEDIA_AVAILABLE, p.MEDIA_PARTIAL
 PENDING, PROCESSING = 2, 3  # Overseerr media status
 OPEN_REQUEST = (p.REQ_PENDING, p.REQ_APPROVED)
@@ -177,14 +181,16 @@ def link(guild_id, channel_id, message_id):
 
 
 class Bot(discord.Client):
-    def __init__(self, state):
+    def __init__(self, state, link=None):
         super().__init__(intents=discord.Intents(guilds=True))
-        self.state = state
+        self.state, self.api = state, link
         self.tree = app_commands.CommandTree(self)
         self.tree.on_error = self.on_command_error
 
     async def setup_hook(self):
         self.loop.create_task(self.poller())
+        if self.api:
+            await self.api.start(API_PORT, api.certificate(os.path.join(DATA_DIR, "api.pem")))
 
     async def on_ready(self):
         for guild in self.guilds:
@@ -291,24 +297,42 @@ def monitored_without_file(ctx, media, is4k):
     return found if movie.get("monitored") and not movie.get("hasFile") else None
 
 
-async def create_movie_request(interaction, ctx, tmdb_id, category):
+def submit_movie(ctx, tmdb_id, category):
+    """Request a movie in Overseerr. Returns the request, or None when there already is one."""
     is4k = bool(category["is_4k"])
-    media = (await asyncio.to_thread(ctx.overseerr.get, f"/movie/{tmdb_id}")).get("mediaInfo")
-    stuck = await asyncio.to_thread(monitored_without_file, ctx, media, is4k) if is_stale(media) else None
-    await asyncio.to_thread(clear_if_stale, ctx, media)
+    media = ctx.overseerr.get(f"/movie/{tmdb_id}").get("mediaInfo")
+    stuck = monitored_without_file(ctx, media, is4k) if is_stale(media) else None
+    clear_if_stale(ctx, media)
     body = {"mediaType": "movie", "mediaId": tmdb_id, "is4k": is4k,
             "serverId": category["server_id"], "profileId": category["profile_id"],
             "rootFolder": category.get("root_folder") or None}
     try:
-        req = await asyncio.to_thread(ctx.overseerr.post, "/request", body)
+        req = ctx.overseerr.post("/request", body)
     except p.HttpError as e:
         if e.status == 409:
-            return await join(interaction, ctx, "movie", tmdb_id, is4k)
+            return None
         raise
     if stuck:
         base, headers, movie_id = stuck
-        await asyncio.to_thread(p.http, "POST", f"{base}/command", headers,
-                                {"name": "MoviesSearch", "movieIds": [movie_id]})
+        p.http("POST", f"{base}/command", headers, {"name": "MoviesSearch", "movieIds": [movie_id]})
+    return req
+
+
+def submit_tv(ctx, tmdb_id, seasons, media):
+    """Request seasons of a show in Overseerr. Returns the request, or None when there already is one."""
+    clear_if_stale(ctx, media)
+    try:
+        return ctx.overseerr.post("/request", {"mediaType": "tv", "mediaId": tmdb_id, "is4k": False, "seasons": seasons})
+    except p.HttpError as e:
+        if e.status in (409, 202):
+            return None
+        raise
+
+
+async def create_movie_request(interaction, ctx, tmdb_id, category):
+    req = await asyncio.to_thread(submit_movie, ctx, tmdb_id, category)
+    if req is None:
+        return await join(interaction, ctx, "movie", tmdb_id, bool(category["is_4k"]))
     message_id = await asyncio.to_thread(p.track_now, bot_state(interaction), ctx, req, [str(interaction.user.id)])
     await done(interaction, ctx, message_id)
 
@@ -376,7 +400,7 @@ def radarr_upgrade(ctx, tmdb_id, media, have, user_id):
     record = {"kind": "upgrade", "media_type": "movie", "tmdb_id": tmdb_id, "is4k": False,
               "created": int(time.time()), "service_id": media["serviceId"], "arr_id": movie_id,
               "target_resolution": 1080, "wanted_quality": "1080p", "upgrade_from": have,
-              "mentions": [str(user_id)], "requested_by": None, "season_label": "",
+              "mentions": [str(user_id)] if user_id else [], "requested_by": None, "season_label": "",
               "message_id": None, "digest": None, "done_at": None}
     record.update(ctx.overseerr.details("movie", tmdb_id))
     return record
@@ -613,6 +637,12 @@ async def after_tv_request(ctx, details, seasons):
         log.exception("monitoring requested episodes failed")
 
 
+def follow_up(ctx, details, seasons):
+    task = asyncio.create_task(after_tv_request(ctx, details, seasons))
+    BACKGROUND.add(task)
+    task.add_done_callback(BACKGROUND.discard)
+
+
 def sonarr_upgrade(ctx, details):
     """Move the show to TV_UPGRADE_PROFILE in Sonarr and search every episode. Returns the show's title."""
     base, headers, series = sonarr_series(ctx, details)
@@ -694,18 +724,11 @@ async def request_tv(interaction: discord.Interaction, title: str):
     if action == "offer-upgrade":
         return await say(interaction, f"**{name}** is already in Plex. Upgrade every episode to {TV_UPGRADE_PROFILE}?",
                          view=TvUpgrade(details))
-    await asyncio.to_thread(clear_if_stale, ctx, details.get("mediaInfo"))
-    try:
-        req = await asyncio.to_thread(ctx.overseerr.post, "/request",
-                                      {"mediaType": "tv", "mediaId": tmdb_id, "is4k": False, "seasons": seasons})
-    except p.HttpError as e:
-        if e.status in (409, 202):
-            await join(interaction, ctx, "tv", tmdb_id, False)
-            return await offer_tv_upgrade(interaction, ctx, details, name)
-        raise
-    task = asyncio.create_task(after_tv_request(ctx, details, seasons))
-    BACKGROUND.add(task)
-    task.add_done_callback(BACKGROUND.discard)
+    req = await asyncio.to_thread(submit_tv, ctx, tmdb_id, seasons, details.get("mediaInfo"))
+    if req is None:
+        await join(interaction, ctx, "tv", tmdb_id, False)
+        return await offer_tv_upgrade(interaction, ctx, details, name)
+    follow_up(ctx, details, seasons)
     message_id = await asyncio.to_thread(p.track_now, bot_state(interaction), ctx, req, [str(interaction.user.id)])
     await done(interaction, ctx, message_id)
     others = [s["seasonNumber"] for s in details.get("seasons") or []
@@ -732,7 +755,7 @@ async def issue(interaction: discord.Interaction, kind: str, title: str, problem
     message = f"{details or problem} (reported in Discord by {interaction.user.display_name})"
     await asyncio.to_thread(ctx.overseerr.post, "/issue",
                             {"issueType": ISSUE_TYPES[problem], "message": message, "mediaId": media_id})
-    await say(interaction, f"Reported. Thanks!")
+    await say(interaction, "Reported. Thanks!")
 
 
 @issue.autocomplete("title")
@@ -758,6 +781,29 @@ async def ping(interaction: discord.Interaction):
     await say(interaction, "Pong")
 
 
+def may_pair(interaction):
+    """Discord hides these commands from others, but a server can change that, so it is checked again here."""
+    return interaction.permissions.administrator
+
+
+@app_commands.command(name="pair", description="Connect an app such as VibeCast")
+@app_commands.default_permissions(administrator=True)
+async def pair(interaction: discord.Interaction):
+    if not may_pair(interaction):
+        return await say(interaction, "Only an administrator of this server can connect an app.")
+    code = interaction.client.api.devices.new_code()
+    await say(interaction, f"Enter this code in the app within 5 minutes: **{code[:4]} {code[4:]}**\n"
+                           "It works once. Don't share it.")
+
+
+@app_commands.command(name="unpair", description="Disconnect every connected app")
+@app_commands.default_permissions(administrator=True)
+async def unpair(interaction: discord.Interaction):
+    if not may_pair(interaction):
+        return await say(interaction, "Only an administrator of this server can disconnect apps.")
+    await say(interaction, f"Disconnected: {interaction.client.api.devices.forget_all()}")
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", stream=sys.stdout)
     logging.getLogger("discord").setLevel(logging.WARNING)
@@ -766,8 +812,11 @@ def main():
         if command.name != "tv" and command.name not in settings["movie_commands"]:
             request.remove_command(command.name)
     state = p.load_state()
-    bot = Bot(state)
-    for command in (request, issue, help_command, ping):
+    link = None
+    if API_PORT:
+        link = api.Api(sys.modules[__name__], state, api.Devices(os.path.join(DATA_DIR, "devices.json")))
+    bot = Bot(state, link)
+    for command in (request, issue, help_command, ping) + ((pair, unpair) if link else ()):
         bot.tree.add_command(command)
     bot.run(settings["discord"]["bot_token"], log_handler=None)
 

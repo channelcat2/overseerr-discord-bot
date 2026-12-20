@@ -548,7 +548,8 @@ def upgrade_request(track, overseerr):
     return {"status": REQ_APPROVED, "is4k": False, "media": media}
 
 
-def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
+def stage_of(rid, track, by_id, now, overseerr):
+    """(request, stage): where a request stands now. Updates the record with what it learns."""
     if track.get("kind") == "upgrade":
         req = upgrade_request(track, overseerr)
     else:
@@ -580,6 +581,11 @@ def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
         if found:
             track["file_quality"] = found[0]
             stage = dict(stage, stage="available")
+    return req, stage
+
+
+def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
+    req, stage = stage_of(rid, track, by_id, now, overseerr)
     final = stage["stage"] in FINAL_STAGES
     if stage["stage"] == "available" and track["media_type"] == "movie" and not track.get("file_quality"):
         try:
