@@ -17,6 +17,7 @@ import discord
 from discord import app_commands
 
 import api
+import portmap
 import config
 import progress as p
 
@@ -195,6 +196,8 @@ class Bot(discord.Client):
             context = api.certificate(os.path.join(DATA_DIR, "api.pem"))
             self.api.devices.check = api.check_digits(os.path.join(DATA_DIR, "api.pem"))
             await self.api.start(API_PORT, context)
+            if self.api.anywhere:
+                self.loop.create_task(self.api.given.keep())
 
     async def on_ready(self):
         for guild in self.guilds:
@@ -796,9 +799,16 @@ async def pair(interaction: discord.Interaction):
     if not may_pair(interaction):
         return await say(interaction, "Only an administrator of this server can connect an app.")
     code = interaction.client.api.devices.new_code()
-    where = ("The app finds Reelhound on the home network, or through a VPN to it."
-             if not interaction.client.api.anywhere else
-             f"The app finds Reelhound on the home network, or from anywhere at {PUBLIC_ADDRESS or 'your public address'}.")
+    link = interaction.client.api
+    reach = link.given if link.anywhere else None
+    if not reach:
+        where = "The app finds Reelhound on the home network, or through a VPN to it."
+    elif reach.opened or reach.given:
+        where = "The app finds Reelhound by itself, at home or anywhere else."
+    else:
+        where = (f"The app finds Reelhound at home, and anywhere else once your router lets it in: if you haven't "
+                 f"yet, forward TCP port {API_PORT} on the router to this machine's port {API_PORT}, straight through "
+                 f"and not by a web proxy, or turn on UPnP there.")
     await say(interaction, f"Enter this code in the app within 5 minutes: **{code[:4]} {code[4:8]} {code[8:]}**\n"
                            f"It works once. Don't share it. {where}")
 
@@ -822,7 +832,7 @@ def main():
     link = None
     if API_PORT:
         link = api.Api(sys.modules[__name__], state, api.Devices(os.path.join(DATA_DIR, "devices.json")),
-                       anywhere=API_ACCESS == "anywhere", public=[PUBLIC_ADDRESS])
+                       anywhere=API_ACCESS == "anywhere", public=portmap.Reach(API_PORT, PUBLIC_ADDRESS))
     bot = Bot(state, link)
     for command in (request, issue, help_command, ping) + ((pair, unpair) if link else ()):
         bot.tree.add_command(command)

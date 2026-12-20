@@ -32,11 +32,12 @@ You don't type an address. VibeCast looks for Reelhound next to your Plex server
 
 ### From outside the home network
 
-By default Reelhound only answers the home network. To use it from anywhere without a VPN:
+By default Reelhound only answers the home network. To use it from anywhere without a VPN, set `API_ACCESS=anywhere`. Reelhound then:
 
-1. Forward TCP port `API_PORT` on your router to Reelhound, as you may have done for Plex. Forward it as it is: a reverse proxy that puts its own certificate in front breaks the check above.
-2. Set `API_ACCESS=anywhere`.
-3. Optionally set `PUBLIC_ADDRESS` to how it is reached from outside, such as `reelhound.example.com:30052`. Paired apps then use it when they are away.
+- asks your router to open `API_PORT`, with UPnP or NAT-PMP, and keeps it open while it runs. In Docker this needs `network_mode: host`, since routers only answer their own network.
+- learns the home's public address and gives it to paired apps, so they connect when they are away.
+
+If the router won't open the port, `/pair` says so: forward TCP port `API_PORT` to Reelhound by hand, as you may have done for Plex. Forward it as it is: a reverse proxy that puts its own certificate in front breaks the check above. Optionally set `PUBLIC_ADDRESS` to a name that follows the home, such as `reelhound.example.com:30052`, and `ROUTER_ADDRESS` when the router isn't the default route.
 
 When Reelhound runs on the same computer as Plex, VibeCast also tries the address Plex has outside the home, so nothing has to be typed there either. Wrong codes stop an address from pairing for 15 minutes after 10 tries, and every code works once, for 5 minutes and 5 tries.
 

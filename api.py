@@ -156,10 +156,17 @@ class Api:
         anywhere: answer apps outside the home network too. public: where they reach it from outside, such as
         "reelhound.example.com:30052", which a paired app is told so it can still connect away from home."""
         self.bot, self.state, self.devices = bot, state, devices
-        self.anywhere, self.public = anywhere, [a for a in public if a]
+        self.anywhere, self.given = anywhere, public
+
         self.failed = {}  # address: times of wrong codes
         self.cache = {}
         self.busy = {}
+
+    @property
+    def public(self):
+        """public: a list, or anything with addresses that change, such as portmap.Reach."""
+        found = getattr(self.given, "addresses", self.given)
+        return [a for a in found if a] if self.anywhere else []
 
     def app(self):
         @web.middleware
@@ -211,7 +218,7 @@ class Api:
 
     async def info(self, request):
         """Where a paired app can reach the bot from outside the home network."""
-        return web.json_response({"addresses": self.public if self.anywhere else []})
+        return web.json_response({"addresses": self.public})
 
     async def pair(self, request):
         body = await self.body(request)
@@ -220,7 +227,7 @@ class Api:
             self.fail(request.remote)
             return web.json_response({"error": "Wrong or expired code"}, status=403)
         log.info("paired with a new app")
-        return web.json_response({"token": token, "addresses": self.public if self.anywhere else []})
+        return web.json_response({"token": token, "addresses": self.public})
 
     @staticmethod
     async def body(request):
