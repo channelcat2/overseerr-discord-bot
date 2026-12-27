@@ -5,7 +5,7 @@ A Discord bot for [Overseerr](https://overseerr.dev).
 Request movies and shows in Discord through Overseerr, and follow each request in one live message: searching, downloading with its progress and quality, in Plex.
 
 - `/request movie`, `movie-4k`, `movie-ultra-quality` and `tv`, with suggestions as you type
-- Offers an upgrade for what is already in Plex, and the missing episodes of a show
+- Offers an upgrade to 4K or 1080p for movies and shows that are in Plex in less, and the missing episodes of a show
 - `/issue` reports a problem to Overseerr
 - Clears fake downloads out of Sonarr's queue and searches again
 

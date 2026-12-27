@@ -28,7 +28,6 @@ CODE_SECONDS, CODE_TRIES = 300, 5
 FAIL_LIMIT, FAIL_SECONDS = 10, 900  # wrong codes from one address before it may not pair for a while, and how long
 CACHE_SECONDS = 600
 LABELS = {"movie": "Download", "movie-4k": "Download in 4K", "movie-ultra-quality": "Download 4K Remux"}
-UPGRADES = {"movie-4k": "Upgrade to 4K", "movie-ultra-quality": "Upgrade to 4K Remux"}
 
 
 def nearby(address):
@@ -327,11 +326,7 @@ class Api:
                     found = ctx.overseerr.movie_file(media, False)
                 except (p.HttpError, OSError):
                     found = None
-                if bot.wants_1080_offer(found):
-                    options["1080p"] = "Upgrade to 1080p"
-                has_4k = bool(found and found[1] >= 2160)  # the main Radarr may take 4K too: then only a remux is better
-                options.update({n: UPGRADES.get(n, n) for n, c in commands.items() if c["is_4k"]
-                                and not (has_4k and (n == "movie-4k" or "remux" in found[0].lower()))})
+                options = bot.movie_upgrades(commands, found, p.upgrading(self.state, kind, number, 1080))
         else:
             action, seasons = bot.tv_action(details)
             if action == "request":
@@ -339,10 +334,7 @@ class Api:
                 options["tv"] = "Download" if len(seasons) == len(real) else "Download " + p.season_label(seasons).lower()
             elif bot.find_gaps(ctx, details)[0]:
                 options["missing"] = "Get missing episodes"
-            options.update(bot.tv_upgrades(ctx, details))
-            for target, option in ((2160, "tv-4k"), (1080, "upgrade")):  # not while that is on its way
-                if self.upgrading(number, target):
-                    options.pop(option, None)
+            options.update(bot.tv_upgrades(ctx, details, self.state)[0])
         state = state_of(media)
         if state == "requested" and bot.is_stale(media):
             state = "none"
@@ -387,16 +379,10 @@ class Api:
                 p.track_now(self.state, ctx, req, [])
         elif option == "missing":
             bot.fetch_missing(ctx, details)
-        elif option in ("upgrade", "tv-4k"):
-            p.track_upgrade(self.state, ctx, bot.sonarr_upgrade_to(ctx, details, 2160 if option == "tv-4k" else 1080))
+        elif option in bot.TV_UPGRADES:
+            p.track_upgrade(self.state, ctx, bot.sonarr_upgrade_to(ctx, details, bot.TV_UPGRADES[option]))
 
     # ---- Progress ----
-
-    def upgrading(self, number, target):
-        """Whether better copies of a show's episodes are being looked for or fetched, of at least that many lines."""
-        with p.STATE_LOCK:
-            return any(t.get("kind") == "upgrade" and (t["media_type"], t["tmdb_id"]) == ("tv", number) and not t["done_at"]
-                       and t["target_resolution"] >= target for t in self.state["tracked"].values())
 
     @staticmethod
     def quality(track):

@@ -90,31 +90,6 @@ class TvActionTests(unittest.TestCase):
         self.assertIn(("POST", "/command", {"name": "SeasonSearch", "seriesId": 224, "seasonNumber": 2}), calls)
         self.assertEqual([c for c in calls if c[2] and c[2].get("seasonNumber") == 3], [])
 
-    def test_upgrade_offered_for_seasons_already_in_plex(self):
-        class Ctx:
-            class overseerr:
-                @staticmethod
-                def get(path):
-                    return [{"is4k": False, "hostname": "h", "port": 1, "apiKey": "k"}]
-
-        def check(season_status, profile_id):
-            def fake_http(method, url, headers, body=None):
-                if "/series?" in url:
-                    return [{"id": 224, "qualityProfileId": profile_id}]
-                return [{"id": 1, "name": "Any"}, {"id": 4, "name": b.TV_UPGRADE_PROFILE}, {"id": 5, "name": "4K"}]
-            real, p.http = p.http, fake_http
-            try:
-                details = show(season_status, 4)
-                details["externalIds"] = {"tvdbId": 371572}
-                return b.upgrade_on_offer(Ctx, details)
-            finally:
-                p.http = real
-
-        self.assertTrue(check({1: 5, 2: 3}, 1))
-        self.assertFalse(check({1: 5, 2: 3}, 4))
-        self.assertFalse(check({1: 5, 2: 3}, 5))
-        self.assertFalse(check({1: 3, 2: 3}, 1))
-
     def test_nothing_pending_is_not_stale(self):
         self.assertFalse(b.is_stale({"status": 5, "seasons": [{"seasonNumber": 1, "status": 5}], "requests": []}))
         self.assertFalse(b.is_stale(None))

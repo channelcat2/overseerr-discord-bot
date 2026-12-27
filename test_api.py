@@ -173,7 +173,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.ovs.media[5] = {"status": 5, "ratingKey": "88"}
         t = await self.title(5)
         self.assertEqual((t["state"], t["plexKey"], [o["id"] for o in t["options"]]),
-                         ("available", "88", ["1080p", "movie-4k"]))
+                         ("available", "88", ["movie-4k", "1080p"]))
 
     async def test_a_film_that_is_4k_already_is_not_offered_it_again(self):
         self.ovs.media[5] = {"status": 5, "ratingKey": "88"}
@@ -238,6 +238,7 @@ class FakeSonarr:
         {"quality": {"id": 21, "name": "Bluray-2160p Remux", "source": "blurayRaw", "resolution": 2160}, "allowed": False}]}]
 
     def __init__(self):
+        self.aired = None  # the day of the one episode without a file
         self.lines = {1: 480, 2: 1080, 3: 2160, 9: 480}
         self.series = {"id": 7, "title": "Quiet Town", "qualityProfileId": 1, "monitored": False}
         self.profiles, self.queue, self.sent, self.status = list(self.PROFILES), [], [], "started"
@@ -258,7 +259,7 @@ class FakeSonarr:
             return [{"id": 10 + e, "quality": {"quality": {"resolution": n}}} for e, n in self.lines.items()]
         if path.startswith("/episode?"):
             return [{"id": e, "seasonNumber": 0 if e == 9 else e, "episodeNumber": 1, "episodeFileId": 10 + e, "hasFile": True, "monitored": False}
-                    for e in self.lines] + [{"id": 4, "seasonNumber": 3, "episodeNumber": 2, "episodeFileId": 0, "monitored": True}]
+                    for e in self.lines] + [{"id": 4, "seasonNumber": 3, "episodeNumber": 2, "episodeFileId": 0, "monitored": True, "airDateUtc": self.aired}]
         if path.startswith("/queue?"):
             return {"records": self.queue}
         if path.startswith("/command/"):
@@ -336,6 +337,54 @@ class ShowUpgradeTests(unittest.IsolatedAsyncioTestCase):
         poll()
         self.assertEqual((track["ended"], track["file_quality"]), ("available", "4K"))
         self.assertIn("2 of 2 episodes in 4K", self.posts[-1]["embeds"][0]["description"])
+
+    async def discord(self, command, *args):
+        """What the bot says to somebody who runs a command, and its buttons."""
+        self.someone = mock.Mock(user=mock.Mock(id=42), channel_id="c", delete_original_response=mock.AsyncMock())
+        self.someone.client.state, self.someone.response.defer = self.state, mock.AsyncMock()
+        with mock.patch.object(bot, "say", mock.AsyncMock()) as said, mock.patch.object(bot, "resolve", mock.AsyncMock(return_value=9)):
+            await command(self.someone, *args)
+        self.view = said.call_args.kwargs.get("view")
+        return said.call_args.args[1], [b.label for b in self.view.children] if self.view else []
+
+    async def test_discord_offers_the_same_for_a_show(self):
+        with mock.patch.object(bot, "find_gaps", return_value=([], [], 3)):
+            text, buttons = await self.discord(bot.request_tv.callback, "Quiet Town")
+            self.assertIn("season 1 in 480p, season 2 in 1080p, season 3 in 4K.", text)
+            self.assertEqual(buttons, ["Upgrade to 4K", "Upgrade to 1080p", "No thanks"])
+            await self.view.children[0].callback(self.someone)
+            track = next(iter(self.state["tracked"].values()))
+            self.assertEqual((track["target_resolution"], track["mentions"], len(self.posts)), (2160, ["42"], 1))
+            self.assertIn("4K wanted", self.posts[0]["embeds"][0]["description"])
+            self.someone.delete_original_response.assert_awaited()
+            text, buttons = await self.discord(bot.request_tv.callback, "Quiet Town")
+            self.assertIn("already being looked for", text)
+            self.assertEqual(buttons, [])
+            self.state["tracked"].clear()
+            self.sonarr.lines = {1: 2160, 2: 2160, 3: 2160}
+            self.assertIn("in Plex: in 4K. There is nothing better", (await self.discord(bot.request_tv.callback, "Quiet Town"))[0])
+
+    async def test_discord_fills_gaps_and_upgrades_in_one_go(self):
+        self.sonarr.aired = "2011-01-01T00:00:00Z"
+        text, buttons = await self.discord(bot.request_tv.callback, "Quiet Town")
+        self.assertIn("only partly in Plex", text)
+        self.assertEqual(buttons, ["Get the missing episodes", "Missing + upgrade to 4K", "Missing + upgrade to 1080p", "No thanks"])
+        await self.view.children[1].callback(self.someone)
+        searches = [b for _, path, b in self.sonarr.sent if path == "/command"]
+        self.assertEqual([s["name"] for s in searches], ["SeasonSearch", "SeasonSearch", "EpisodeSearch"])
+        self.assertEqual(searches[-1]["episodeIds"], [4])
+
+    async def test_discord_offers_a_film_only_what_is_better(self):
+        film = {"id": 9, "title": "Film", "releaseDate": "2001-01-01", "mediaInfo": {"status": 5}}
+        overseerr = p.Context().overseerr
+        overseerr.get = lambda path: film
+        for copy, command, buttons in ((("DVD", 480), "movie", ["Upgrade to 4K", "Upgrade to 1080p", "No thanks"]),
+                                       (("Bluray-1080p", 1080), "movie", ["Upgrade to 4K", "No thanks"]),
+                                       (("WEBDL-2160p", 2160), "movie", []), (("WEBDL-2160p", 2160), "movie-4k", [])):
+            overseerr.movie_file = lambda media, is4k: copy
+            text, shown = await self.discord(bot.request_movie, "Film", command)
+            self.assertEqual(shown, buttons, (copy, command))
+            self.assertIn(copy[0], text)
 
     async def test_4k_takes_the_place_of_a_1080p_upgrade(self):
         self.assertEqual(await self.order("upgrade"), 200)

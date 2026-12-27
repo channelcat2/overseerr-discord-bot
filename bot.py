@@ -3,7 +3,7 @@
 
 - The reply to a request is one live status message (see progress.py), posted the moment the request is made.
 - Asking for something that is already in Plex offers an upgrade instead (only the requester sees the
-  prompt): movies to 1080p or 4K through Radarr, shows to TV_UPGRADE_PROFILE in Sonarr.
+  prompt): 4K or 1080p, through Radarr for movies and Sonarr for shows, and only what is better than the copy there.
 
 Settings come from config.json, see config.py.
 """
@@ -353,22 +353,36 @@ async def join(interaction, ctx, media_type, tmdb_id, is4k):
                if message_id else "That's already been requested and is on its way.")
 
 
+MOVIE_UPGRADES = {"movie-4k": "Upgrade to 4K", "movie-ultra-quality": "Upgrade to 4K Remux"}
+
+
+def movie_upgrades(commands, found, running=False):
+    """{option: label} of what is better than the copy in the main Radarr, best choice first.
+
+    found: its (quality name, lines), or None when Radarr can't tell. running: a 1080p upgrade is on its way."""
+    has_4k = found is not None and found[1] >= 2160  # the main Radarr may take 4K too: then only a remux is better
+    options = {n: MOVIE_UPGRADES.get(n, n) for n, c in commands.items() if c["is_4k"]
+               and not (has_4k and (n == "movie-4k" or "remux" in found[0].lower()))}
+    if wants_1080_offer(found) and not running:
+        options["1080p"] = "Upgrade to 1080p"
+    return options
+
+
+def add_choices(view, options, make_callback):
+    """A button for each option, the first one highlighted."""
+    for i, (option, label) in enumerate(options.items()):
+        button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary if i else discord.ButtonStyle.primary)
+        button.callback = make_callback(option)
+        view.add_item(button)
+
+
 class MovieUpgrade(discord.ui.View):
-    def __init__(self, tmdb_id, categories, media=None, have=None):
-        """media/have: Overseerr mediaInfo and Radarr's quality name, when an in-place 1080p upgrade is on offer."""
+    def __init__(self, tmdb_id, categories, options, media=None, have=None):
+        """options: from movie_upgrades. media/have: Overseerr mediaInfo and Radarr's quality name, for a 1080p upgrade in place."""
         super().__init__(timeout=900)
         self.tmdb_id = tmdb_id
         self.media, self.have = media, have
-        if media is not None:
-            button = discord.ui.Button(label="Upgrade to 1080p", style=discord.ButtonStyle.primary)
-            button.callback = self.upgrade_1080
-            self.add_item(button)
-        for name, label, style in (("movie-4k", "Upgrade to 4K", discord.ButtonStyle.primary),
-                                   ("movie-ultra-quality", "4K Remux", discord.ButtonStyle.secondary)):
-            if name in categories:
-                button = discord.ui.Button(label=label, style=style)
-                button.callback = self.make_callback(categories[name])
-                self.add_item(button)
+        add_choices(self, options, lambda o: self.upgrade_1080 if o == "1080p" else self.make_callback(categories[o]))
         cancel = discord.ui.Button(label="No thanks", style=discord.ButtonStyle.secondary)
         cancel.callback = self.cancel
         self.add_item(cancel)
@@ -415,28 +429,33 @@ def radarr_upgrade(ctx, tmdb_id, media, have, user_id):
     return record
 
 
+async def start_tv_upgrade(interaction, ctx, details, option):
+    """Look for the better copies and follow them in one status message. Returns its id, or None if that was on its way already."""
+    lines, user = TV_UPGRADES[option], str(interaction.user.id)
+    if p.upgrading(bot_state(interaction), "tv", details["id"], lines):
+        return await asyncio.to_thread(p.add_mention, bot_state(interaction), ctx, "tv", details["id"], False, user)
+    record = await asyncio.to_thread(sonarr_upgrade_to, ctx, details, lines, user)
+    return await asyncio.to_thread(p.track_upgrade, bot_state(interaction), ctx, record)
+
+
 class TvUpgrade(discord.ui.View):
-    def __init__(self, details):
+    def __init__(self, details, options):
+        """options: from tv_upgrades."""
         super().__init__(timeout=900)
         self.details = details
+        add_choices(self, options, self.make_callback)
+        cancel = discord.ui.Button(label="No thanks", style=discord.ButtonStyle.secondary)
+        cancel.callback = self.cancel
+        self.add_item(cancel)
 
-    @discord.ui.button(label=f"Upgrade to {TV_UPGRADE_PROFILE}", style=discord.ButtonStyle.primary)
-    async def upgrade(self, interaction, button):
-        await interaction.response.defer()
-        ctx = p.Context()
-        title = await asyncio.to_thread(sonarr_upgrade, ctx, self.details)
-        await asyncio.to_thread(ctx.discord.post, ctx.channel_id, {
-            "content": f"<@{interaction.user.id}>",
-            "embeds": [{"title": f"\U0001f4fa {title}", "color": p.COLORS["searching"],
-                        "description": f"⬆️ Upgrading to **{TV_UPGRADE_PROFILE}**\n"
-                                       "\U0001f50e Sonarr is searching for better copies of every episode - "
-                                       "they replace the old ones as they land."}],
-            "allowed_mentions": {"parse": [], "users": [str(interaction.user.id)]},
-        })
-        await interaction.delete_original_response()
+    def make_callback(self, option):
+        async def callback(interaction):
+            await interaction.response.defer()
+            ctx = p.Context()
+            await done(interaction, ctx, await start_tv_upgrade(interaction, ctx, self.details, option))
+        return callback
 
-    @discord.ui.button(label="No thanks", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction, button):
+    async def cancel(self, interaction):
         await interaction.response.defer()
         await interaction.delete_original_response()
 
@@ -555,32 +574,31 @@ class TvGaps(discord.ui.View):
     """Shown when a requested show is partly in Plex with aired episodes missing: fill the gaps, optionally
     upgrading what's there in the same go."""
 
-    def __init__(self, details, offer_upgrade):
+    def __init__(self, details, options):
+        """options: from tv_upgrades."""
         super().__init__(timeout=900)
         self.details = details
         get = discord.ui.Button(label="Get the missing episodes", style=discord.ButtonStyle.primary)
         get.callback = self.get_missing
         self.add_item(get)
-        if offer_upgrade:
-            both = discord.ui.Button(label=f"Missing + upgrade all to {TV_UPGRADE_PROFILE}",
-                                     style=discord.ButtonStyle.secondary)
-            both.callback = self.get_and_upgrade
+        for option, label in options.items():
+            both = discord.ui.Button(label=f"Missing + {label[0].lower()}{label[1:]}", style=discord.ButtonStyle.secondary)
+            both.callback = self.make_callback(option)
             self.add_item(both)
         cancel = discord.ui.Button(label="No thanks", style=discord.ButtonStyle.secondary)
         cancel.callback = self.cancel
         self.add_item(cancel)
 
-    async def run(self, interaction, upgrade):
+    async def run(self, interaction, option=None):
         await interaction.response.defer()
         ctx = p.Context()
-        title, missing = await asyncio.to_thread(fetch_missing, ctx, self.details, not upgrade)
+        if option:  # first, so that the missing episodes are looked for in the better quality too
+            await start_tv_upgrade(interaction, ctx, self.details, option)
+        title, missing = await asyncio.to_thread(fetch_missing, ctx, self.details)
         lines = []
         if missing:
             lines.append(f"\U0001f9e9 Getting {len(missing)} missing episode{'s' * (len(missing) != 1)}: "
                          f"{episode_list(missing)}")
-        if upgrade:
-            await asyncio.to_thread(sonarr_upgrade, ctx, self.details)
-            lines.append(f"⬆️ Upgrading every episode to **{TV_UPGRADE_PROFILE}**")
         lines.append("\U0001f50e Sonarr is searching - episodes show up in Plex as they land.")
         await asyncio.to_thread(ctx.discord.post, ctx.channel_id, {
             "content": f"<@{interaction.user.id}>",
@@ -589,11 +607,13 @@ class TvGaps(discord.ui.View):
         })
         await interaction.delete_original_response()
 
-    async def get_missing(self, interaction):
-        await self.run(interaction, upgrade=False)
+    def make_callback(self, option):
+        async def callback(interaction):
+            await self.run(interaction, option)
+        return callback
 
-    async def get_and_upgrade(self, interaction):
-        await self.run(interaction, upgrade=True)
+    async def get_missing(self, interaction):
+        await self.run(interaction)
 
     async def cancel(self, interaction):
         await interaction.response.defer()
@@ -606,25 +626,12 @@ async def offer_gaps(interaction, ctx, details, name, seasons=None):
         missing, stuck, aired = await asyncio.to_thread(find_gaps, ctx, details, seasons)
         if not missing:
             return False
-        upgrade = await asyncio.to_thread(upgrade_on_offer, ctx, details)
+        options, _ = await asyncio.to_thread(tv_upgrades, ctx, details, bot_state(interaction))
     except Exception:
         log.exception("checking %s for missing episodes failed", name)
         return False
-    await say(interaction, gap_summary(name, missing, stuck, aired), view=TvGaps(details, upgrade))
+    await say(interaction, gap_summary(name, missing, stuck, aired), view=TvGaps(details, options))
     return True
-
-
-def upgrade_on_offer(ctx, details):
-    """True when some of the show is already in Plex and Sonarr has it on a profile below TV_UPGRADE_PROFILE."""
-    mi = details.get("mediaInfo") or {}
-    if not any(s.get("status") in (AVAILABLE, PARTIAL) for s in mi.get("seasons") or []):
-        return False
-    base, headers, series = sonarr_series(ctx, details)
-    if not series:
-        return False
-    profiles = {q["id"]: q["name"] for q in p.http("GET", f"{base}/qualityprofile", headers)}
-    profile = profiles.get(series["qualityProfileId"], "")
-    return profile != TV_UPGRADE_PROFILE and "4K" not in profile
 
 
 def tv_copies(ctx, details):
@@ -634,11 +641,28 @@ def tv_copies(ctx, details):
     return (series, p.episode_copies(base, headers, series["id"])) if series else (None, {})
 
 
-def tv_upgrades(ctx, details):
-    """{option id: label} of the better copies that can be looked for, for the episodes that Plex has."""
+TV_UPGRADES = {"tv-4k": 2160, "upgrade": 1080}  # option: lines
+
+
+def copies_text(copies):
+    """Such as "Season 1 in 480p and 720p, season 2 in 4K", from tv_copies. Counted for a show with many seasons."""
+    name = lambda lines: "4K" if lines >= 2160 else f"{lines}p" if lines else "SD"
+    seasons, every = {}, sorted((lines for _, lines in copies.values()), reverse=True)
+    for season, lines in copies.values():
+        seasons.setdefault(season, set()).add(lines)
+    if len(set(every)) == 1:
+        return "in " + name(every[0])
+    if len(seasons) > 4:
+        return ", ".join(f"{every.count(n)} episode{'s' * (every.count(n) != 1)} in {name(n)}" for n in dict.fromkeys(every))
+    return ", ".join(f"season {n} in {' and '.join(name(x) for x in sorted(seasons[n]))}" for n in sorted(seasons))
+
+
+def tv_upgrades(ctx, details, state):
+    """({option: label} of the better copies that can be looked for, best choice first, copies_text of what is there).
+    Leaves out what is on its way already."""
     series, copies = tv_copies(ctx, details)
-    if not series:
-        return {}
+    if not copies:
+        return {}, ""
     options = {}
     if any(lines < 2160 for _, lines in copies.values()):
         base, headers = sonarr_api(ctx)
@@ -647,18 +671,20 @@ def tv_upgrades(ctx, details):
         options["tv-4k"] = "Look for 4K again" if profile == TV_4K_PROFILE else "Upgrade to 4K"
         if any(lines < 1080 for _, lines in copies.values()) and profile != TV_UPGRADE_PROFILE and "4K" not in profile:
             options["upgrade"] = "Upgrade to " + TV_UPGRADE_PROFILE.removeprefix("HD-")
-    return options
+    return ({o: label for o, label in options.items() if not p.upgrading(state, "tv", details["id"], TV_UPGRADES[o])},
+            copies_text(copies))
 
 
 async def offer_tv_upgrade(interaction, ctx, details, name):
     """After requesting the missing seasons, offer to upgrade the ones already in Plex (requester only)."""
     try:
-        if not await asyncio.to_thread(upgrade_on_offer, ctx, details):
+        options, have = await asyncio.to_thread(tv_upgrades, ctx, details, bot_state(interaction))
+        if not options:
             return
     except Exception:
         return log.exception("checking for a TV upgrade failed")
-    await interaction.followup.send(f"Some of **{name}** is already in Plex. Upgrade those episodes to "
-                                    f"{TV_UPGRADE_PROFILE} too?", view=TvUpgrade(details), ephemeral=True)
+    await interaction.followup.send(f"**{name}** is already in Plex: {have}. Want an upgrade? Each new copy "
+                                    "replaces the old one.", view=TvUpgrade(details, options), ephemeral=True)
 
 
 async def after_tv_request(ctx, details, seasons):
@@ -697,7 +723,7 @@ def tv_4k_profile(base, headers):
     return p.http("POST", f"{base}/qualityprofile", headers, new)
 
 
-def sonarr_upgrade_to(ctx, details, lines):
+def sonarr_upgrade_to(ctx, details, lines, user_id=None):
     """Look for copies with at least that many lines (1080 or 2160) of the episodes in Plex that have fewer. Sonarr replaces
     each old copy when the better one is imported. Returns a progress tracking record, see p.upgrade_request."""
     series, copies = tv_copies(ctx, details)
@@ -722,24 +748,10 @@ def sonarr_upgrade_to(ctx, details, lines):
               "service_id": server.get("id", 0), "arr_id": series["id"], "target_resolution": lines, "wanted_quality": wanted,
               "upgrade_from": " and ".join(f"{n}p" if n else "SD" for n in sorted({had for _, had in low.values()})),
               "episodes": sorted(low), "upgraded": 0, "searches": [s["id"] for s in searches if s and s.get("id")],
-              "mentions": [], "requested_by": None, "season_label": p.season_label(seasons), "message_id": None,
+              "mentions": [str(user_id)] if user_id else [], "requested_by": None, "season_label": p.season_label(seasons), "message_id": None,
               "digest": None, "done_at": None}
     record.update(ctx.overseerr.details("tv", details["id"]))
     return record
-
-
-def sonarr_upgrade(ctx, details):
-    """Move the show to TV_UPGRADE_PROFILE in Sonarr and search every episode. Returns the show's title."""
-    base, headers, series = sonarr_series(ctx, details)
-    if not series:
-        raise RuntimeError(f"tvdb {(details.get('externalIds') or {}).get('tvdbId')} not in Sonarr")
-    profile = next(q for q in p.http("GET", f"{base}/qualityprofile", headers) if q["name"] == TV_UPGRADE_PROFILE)
-    if series["qualityProfileId"] != profile["id"]:
-        series["qualityProfileId"] = profile["id"]
-        p.http("PUT", f"{base}/series/{series['id']}", headers, series)
-    p.http("POST", f"{base}/command", headers, {"name": "SeriesSearch", "seriesId": series["id"]})
-    log.info("tv upgrade: %s -> %s", series["title"], TV_UPGRADE_PROFILE)
-    return series["title"]
 
 
 request = app_commands.Group(name="request", description="Request new content")
@@ -755,20 +767,27 @@ async def request_movie(interaction, title, command):
         return await say(interaction, f"I couldn't find a movie called **{title}**.")
     details = await asyncio.to_thread(ctx.overseerr.get, f"/movie/{tmdb_id}")
     name = choice_label({**details, "mediaInfo": None})
-    action = movie_action(details.get("mediaInfo"), bool(category["is_4k"]))
+    media = details.get("mediaInfo") or {}
+    action = movie_action(media, bool(category["is_4k"]))
+    found = None
+    if media.get("status") in (AVAILABLE, PARTIAL):
+        try:
+            found = await asyncio.to_thread(ctx.overseerr.movie_file, media, False)
+        except Exception:
+            log.exception("looking up the copy of %s failed", name)
+    if action == "request" and found and category["is_4k"] and command not in movie_upgrades(categories, found):
+        return await say(interaction, f"**{name}** is already in Plex in 4K ({found[0]}).")
     if action == "request":
         return await create_movie_request(interaction, ctx, tmdb_id, category)
     if action == "have-4k":
         return await say(interaction, f"**{name}** is already in Plex in 4K.")
     if action in ("join-hd", "join-4k"):
         return await join(interaction, ctx, "movie", tmdb_id, action == "join-4k")
-    media = details.get("mediaInfo") or {}
-    try:
-        found = await asyncio.to_thread(ctx.overseerr.movie_file, media, False)
-    except Exception:
-        found = None
+    options = movie_upgrades(categories, found, p.upgrading(bot_state(interaction), "movie", tmdb_id, 1080))
     have = f" ({found[0]})" if found else ""
-    view = MovieUpgrade(tmdb_id, categories, *((media, found[0]) if wants_1080_offer(found) else ()))
+    if not options:
+        return await say(interaction, f"**{name}** is already in Plex{have}. There is nothing better to get.")
+    view = MovieUpgrade(tmdb_id, categories, options, media, found and found[0])
     await say(interaction, f"**{name}** is already in Plex{have}. Want an upgrade? The new copy replaces the old one.",
               view=view)
 
@@ -807,8 +826,14 @@ async def request_tv(interaction: discord.Interaction, title: str):
         await join(interaction, ctx, "tv", tmdb_id, False)
         return await offer_tv_upgrade(interaction, ctx, details, name)
     if action == "offer-upgrade":
-        return await say(interaction, f"**{name}** is already in Plex. Upgrade every episode to {TV_UPGRADE_PROFILE}?",
-                         view=TvUpgrade(details))
+        options, have = await asyncio.to_thread(tv_upgrades, ctx, details, bot_state(interaction))
+        text = f"**{name}** is already in Plex" + (f": {have}." if have else ".")
+        if options:
+            return await say(interaction, text + " Want an upgrade? Each new copy replaces the old one.",
+                             view=TvUpgrade(details, options))
+        if p.upgrading(bot_state(interaction), "tv", tmdb_id, 1080):
+            return await say(interaction, text + " Better copies are already being looked for.")
+        return await say(interaction, text + " There is nothing better to get.")
     req = await asyncio.to_thread(submit_tv, ctx, tmdb_id, seasons, details.get("mediaInfo"))
     if req is None:
         await join(interaction, ctx, "tv", tmdb_id, False)
@@ -851,10 +876,10 @@ async def issue_title_autocomplete(interaction, current):
 @app_commands.command(name="help", description="Get the bot's help message")
 async def help_command(interaction: discord.Interaction):
     await say(interaction, "\n".join([
-        "**/request movie** - ask for a movie. If it's already in Plex you'll be offered an upgrade "
-        "(1080p if it's below that, or 4K).",
+        "**/request movie** - ask for a movie. If it's already in Plex you'll be offered what is better than that "
+        "copy: 4K, or 1080p.",
         "**/request movie-4k** / **movie-ultra-quality** - straight to 4K / 4K remux.",
-        "**/request tv** - ask for a show. If it's all in Plex you'll be offered a quality upgrade; if aired "
+        "**/request tv** - ask for a show. If it's in Plex you'll be offered what is better than those copies: 4K, or 1080p; if aired "
         "episodes are missing you'll be offered to get them.",
         "**/issue** - report a problem with something in Plex.",
         "Each request gets a live status message in the channel that shows its progress and quality.",

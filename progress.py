@@ -719,6 +719,13 @@ def track_upgrade(state, ctx, record):
         return record.get("message_id")
 
 
+def upgrading(state, media_type, tmdb_id, lines):
+    """Whether better copies of the title, of at least that many lines, are being looked for or fetched in place."""
+    with STATE_LOCK:
+        return any(t.get("kind") == "upgrade" and (t["media_type"], t["tmdb_id"]) == (media_type, tmdb_id)
+                   and not t["done_at"] and t["target_resolution"] >= lines for t in state["tracked"].values())
+
+
 def add_mention(state, ctx, media_type, tmdb_id, is4k, user_id):
     """Add someone to the open status message for this title. Returns its message id, or None."""
     with STATE_LOCK:
