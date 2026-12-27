@@ -6,6 +6,7 @@ Request movies and shows in Discord through Overseerr, and follow each request i
 
 - `/request movie`, `movie-4k`, `movie-ultra-quality` and `tv`, with suggestions as you type
 - Offers an upgrade to 4K or 1080p for movies and shows that are in Plex in less, and the missing episodes of a show
+- Asks whether 1080p will do when a movie has no 4K copy anywhere but a better one than yours, and gets that instead if you say yes
 - `/issue` reports a problem to Overseerr
 - Clears fake downloads out of Sonarr's queue and searches again
 

@@ -327,6 +327,10 @@ class Api:
                 except (p.HttpError, OSError):
                     found = None
                 options = bot.movie_upgrades(commands, found, p.upgrading(self.state, kind, number, 1080))
+            elif action == "join-4k" and (none := p.not_found(self.state, number)):
+                options = {"instead": none[1]["instead"]["label"]}
+                if p.open_question(none[1]):
+                    options["keep"] = "No, keep looking"
         else:
             action, seasons = bot.tv_action(details)
             if action == "request":
@@ -368,7 +372,9 @@ class Api:
 
     def run(self, ctx, kind, number, option, details):
         bot, media = self.bot, details.get("mediaInfo")
-        if option == "1080p":
+        if option in ("instead", "keep"):
+            bot.answer_instead(ctx, self.state, number, option == "instead")
+        elif option == "1080p":
             have = ctx.overseerr.movie_file(media, False)[0]
             p.track_upgrade(self.state, ctx, bot.radarr_upgrade(ctx, number, media, have, None))
         elif kind == "movie":

@@ -24,7 +24,7 @@ import progress as p
 
 TV_UPGRADE_PROFILE = os.environ.get("TV_UPGRADE_PROFILE", "HD-1080p")
 TV_4K_PROFILE = os.environ.get("TV_4K_PROFILE", "4K or 1080p")  # made in Sonarr at the first 4K upgrade, see tv_4k_profile
-MOVIE_1080_PROFILE = os.environ.get("MOVIE_1080_PROFILE", "HD")
+MOVIE_1080_PROFILE = p.MOVIE_1080_PROFILE
 SWEEP_MINUTES = float(os.environ.get("SWEEP_MINUTES", "10"))  # how often to clear junk grabs from Sonarr's queue
 MISSING_GRACE_HOURS =float(os.environ.get("MISSING_GRACE_HOURS", "24"))  # a just-aired episode isn't "missing" yet
 API_PORT = int(os.environ.get("API_PORT") or 0)  # 0 is off, see api.py
@@ -207,6 +207,21 @@ class Bot(discord.Client):
             synced = await self.tree.sync(guild=guild)
             log.info("commands synced to %s: %s", guild.name, ", ".join(c.name for c in synced))
         log.info("logged in as %s", self.user)
+
+    async def on_interaction(self, interaction):
+        """The buttons of p.question. They have to work after a restart too, so they carry the request themselves."""
+        name = str((interaction.data or {}).get("custom_id") or "")
+        if interaction.type is not discord.InteractionType.component or not name.startswith("instead:"):
+            return
+        _, answer, rid = name.split(":")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            track = self.state["tracked"].get(rid)
+            text = track and await asyncio.to_thread(answer_instead, p.Context(), self.state, track["tmdb_id"], answer == "yes", interaction.user.id)
+        except Exception:
+            log.exception("answering about request #%s failed", rid)
+            text = "Something went wrong talking to Overseerr or Radarr - try again in a minute."
+        await interaction.followup.send(text or "That has been settled already.", ephemeral=True)
 
     async def poller(self):
         last_sweep = 0
@@ -427,6 +442,85 @@ def radarr_upgrade(ctx, tmdb_id, media, have, user_id):
               "message_id": None, "digest": None, "done_at": None}
     record.update(ctx.overseerr.details("movie", tmdb_id))
     return record
+
+
+def answer_instead(ctx, state, tmdb_id, yes, user_id=None):
+    """The answer to whether a lesser copy will do, since there is none in 4K (see p.look_lower). Yes ends the 4K request and gets the
+    other copy in its place, in the same status message. Returns what came of it, in words, or None when that is no longer the question."""
+    found = p.not_found(state, tmdb_id)
+    if not found:
+        return None
+    rid, track = found
+    with p.STATE_LOCK:
+        if track["instead"]["answer"] == "yes" or (not yes and track["instead"]["answer"]):
+            return None
+        before, track["instead"]["answer"] = track["instead"]["answer"], "yes" if yes else "no"
+    if not yes:
+        text = "Still looking for 4K. It downloads as soon as there is a copy."
+        with p.STATE_LOCK:
+            p.close_question(track, ctx.discord, ctx.channel_id, text)
+            p.save_state(state)
+        return text
+    option = track["instead"]["option"]
+    try:
+        media = ctx.overseerr.get(f"/movie/{tmdb_id}")["mediaInfo"]
+        if ctx.overseerr.live_downloads(media, True):
+            track["instead"]["answer"] = before
+            return "A 4K copy was just found and is downloading."
+        if option == "1080p":  # first, so that nothing is given up when this fails
+            record = radarr_upgrade(ctx, tmdb_id, media, track["instead"]["have"], user_id)
+            record.update(message_id=track["message_id"], mentions=sorted(set(record["mentions"]) | set(track["mentions"])))
+            give_up_4k(ctx, rid, media)
+            end_replaced(track)
+            p.track_upgrade(state, ctx, record)
+        else:
+            give_up_4k(ctx, rid, media)
+            end_replaced(track)
+            if req := submit_movie(ctx, tmdb_id, ctx.settings["movie_commands"][option]):
+                p.track_now(state, ctx, req, track["mentions"], track["message_id"])
+    except Exception:
+        if not track["done_at"]:
+            track["instead"]["answer"] = before
+        raise
+    text = "Looking for the " + ("4K" if option == "movie-4k" else option) + " copy instead. It replaces the one in Plex when it is here."
+    with p.STATE_LOCK:
+        p.close_question(track, ctx.discord, ctx.channel_id, text)
+        p.save_state(state)
+    return text
+
+
+class Instead(discord.ui.View):
+    """The same question for somebody who asks for the movie again. The one in the channel is p.question."""
+    def __init__(self, tmdb_id, label):
+        super().__init__(timeout=900)
+        self.tmdb_id = tmdb_id
+        add_choices(self, {True: label, False: "Keep looking"}, self.make_callback)
+
+    def make_callback(self, yes):
+        async def callback(interaction):
+            await interaction.response.defer()
+            text = await asyncio.to_thread(answer_instead, p.Context(), bot_state(interaction), self.tmdb_id, yes, interaction.user.id)
+            await interaction.edit_original_response(content=text or "Reelhound keeps looking for it in 4K.", view=None)
+        return callback
+
+
+def end_replaced(track):
+    with p.STATE_LOCK:
+        track["done_at"], track["ended"] = int(time.time()), "replaced"
+
+
+def give_up_4k(ctx, rid, media):
+    """Radarr stops looking for the 4K copy, and Overseerr forgets the request, so that 4K can be asked for again some day."""
+    if found := ctx.overseerr.arr("radarr", media, True):
+        base, headers, movie_id = found
+        movie = p.http("GET", f"{base}/movie/{movie_id}", headers)
+        if movie.get("monitored") and not movie.get("hasFile"):
+            p.http("PUT", f"{base}/movie/{movie_id}", headers, {**movie, "monitored": False})
+    try:
+        ctx.overseerr.delete(f"/request/{rid}")
+    except p.HttpError as e:
+        if e.status != 404:
+            raise
 
 
 async def start_tv_upgrade(interaction, ctx, details, option):
@@ -781,6 +875,10 @@ async def request_movie(interaction, title, command):
         return await create_movie_request(interaction, ctx, tmdb_id, category)
     if action == "have-4k":
         return await say(interaction, f"**{name}** is already in Plex in 4K.")
+    if action == "join-4k" and (none := p.not_found(bot_state(interaction), tmdb_id)):
+        have = none[1]["instead"]["have"]
+        return await say(interaction, f"No such copy of **{name}** in 4K was found yet, but there is a better one than yours ({have}).",
+                         view=Instead(tmdb_id, none[1]["instead"]["label"]))
     if action in ("join-hd", "join-4k"):
         return await join(interaction, ctx, "movie", tmdb_id, action == "join-4k")
     options = movie_upgrades(categories, found, p.upgrading(bot_state(interaction), "movie", tmdb_id, 1080))

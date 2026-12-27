@@ -31,6 +31,9 @@ POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 # long. A request made in Overseerr itself has nobody to mention and is posted after the same wait.
 MENTION_WAIT_SECONDS = int(os.environ.get("MENTION_WAIT_SECONDS", "150"))
 STALL_HOURS = float(os.environ.get("STALL_HOURS", "6"))
+SEARCH_SECONDS = 180  # a search has begun by then, and what it found is in the queue
+LOOK_LOWER_SECONDS = 300  # between two looks for a lesser copy, since each asks every indexer. See look_lower
+MOVIE_1080_PROFILE = os.environ.get("MOVIE_1080_PROFILE", "HD")
 GIVE_UP_DAYS = float(os.environ.get("GIVE_UP_DAYS", "30"))
 KEEP_DONE_DAYS = 7
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
@@ -165,6 +168,12 @@ def compute(req, track, now):
     return dict(result, stage="searching")
 
 
+def passing(rejection):
+    """Radarr only refuses the release because of the profile the movie has now, or of its present file. An upgrade changes both."""
+    text = str(rejection.get("reason") if isinstance(rejection, dict) else rejection).lower()
+    return "wanted in profile" in text or text.startswith("existing file") or "not monitored" in text
+
+
 def season_label(numbers):
     if not numbers:
         return ""
@@ -239,7 +248,7 @@ def render(track, stage):
     elif s == "searching":
         lines.append("\U0001f50e Searching for a release…")
     elif s == "stalled":
-        lines.append(f"⚠️ No release found yet - still looking ({stage['hours']}h)")
+        lines.append("⚠️ No release found yet - still looking" + (f" ({stage['hours']}h)" if stage["hours"] else ""))
     elif s == "downloading":
         label = {"paused": "Paused", "queued": "Queued"}.get(stage["queue_state"], "Downloading")
         line = f"⏳ {label}  {bar(stage['percent'])}  {stage['percent'] * 100:.0f}%"
@@ -421,6 +430,29 @@ class Overseerr:
                     raise
         return False
 
+    def movie_searching(self, media, is4k):
+        """Whether Radarr is searching for this movie right now. True as well when Radarr can't say yet."""
+        found = self.arr("radarr", media, is4k)
+        if not found:
+            return True
+        base, headers, movie_id = found
+        return any(c.get("name") == "MoviesSearch" and c.get("status") in ("queued", "started")
+                   and movie_id in ((c.get("body") or {}).get("movieIds") or []) for c in http("GET", f"{base}/command", headers))
+
+    def lines_on_offer(self, media, have):
+        """The resolutions above have, such as {1080, 2160}, that the indexers have releases of which Radarr would take for this
+        movie. It asks all of them, which can take a minute. At 1080p only what MOVIE_1080_PROFILE allows counts."""
+        base, headers, movie_id = self.arr("radarr", media, False)
+        profile = next((q for q in http("GET", f"{base}/qualityprofile", headers) if q["name"] == MOVIE_1080_PROFILE), {"items": []})
+        allowed = {q["quality"]["id"] for item in profile["items"] if item.get("allowed") for q in item.get("items") or [item]}
+        out = set()
+        for r in http("GET", f"{base}/release?movieId={movie_id}", headers, timeout=150) or []:
+            quality = (r.get("quality") or {}).get("quality") or {}
+            lines = quality.get("resolution") or 0
+            if lines > have and (lines != 1080 or quality.get("id") in allowed) and all(map(passing, r.get("rejections") or [])):
+                out.add(lines)
+        return out
+
     def movie_file_quality(self, media, is4k):
         """Quality of the file Radarr has for this movie, e.g. 'Bluray-2160p', or None."""
         found = self.movie_file(media, is4k)
@@ -508,6 +540,7 @@ def new_record(r, overseerr, now, mentions=()):
         "media_type": media_type,
         "tmdb_id": media.get("tmdbId"),
         "is4k": bool(r.get("is4k")),
+        "profile_id": r.get("profileId"),
         "created": ts(r.get("createdAt")) or now,
         "requested_by": (r.get("requestedBy") or {}).get("displayName"),
         "season_label": season_label(requested_seasons(r)) if media_type == "tv" else "",
@@ -613,6 +646,12 @@ def stage_of(rid, track, by_id, now, overseerr):
         # Nothing is coming in. Once the searches are over, and what they found had time to get into the queue, there is no better copy yet of what is left. Sonarr keeps looking.
         looking = now - track["created"] < 180 or overseerr.still_searching(req["media"], track.get("searches") or [])
         stage = dict(stage, stage="searching" if looking else "stalled", hours=int((now - track["created"]) // 3600))
+    if stage["stage"] == "searching" and track["media_type"] == "movie" and track.get("is4k") and now - track["created"] >= SEARCH_SECONDS:
+        try:
+            if not overseerr.movie_searching(req["media"], True):  # it is over and brought nothing, so there is no need to wait for hours to say so
+                stage = dict(stage, stage="stalled", hours=int((now - track["created"]) // 3600))
+        except Exception as e:
+            log.warning("request #%s: radarr command lookup failed: %s", rid, e)
     if stage["stage"] == "importing" and track["media_type"] == "movie" and req is not None:
         # Overseerr only notices a new *version* of a movie Plex already had (4K beside HD) in its nightly
         # full scan. Radarr having the file is enough: the remux-fix hook has Plex scan it within a minute.
@@ -630,6 +669,10 @@ def stage_of(rid, track, by_id, now, overseerr):
 def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
     req, stage = stage_of(rid, track, by_id, now, overseerr)
     final = stage["stage"] in FINAL_STAGES
+    track["stage"] = stage["stage"]
+    if stage["stage"] != "stalled" and open_question(track):  # a 4K copy came after all, or nobody wants one any more
+        close_question(track, discord, channel_id, "This is settled: " + (
+            "a 4K copy was found after all." if stage["stage"] in ("downloading", "importing", "available") else "the request is no longer open."))
     if stage["stage"] == "available" and track["media_type"] == "movie" and not track.get("file_quality"):
         try:
             track["file_quality"] = overseerr.movie_file_quality(req.get("media") or {}, bool(req.get("is4k")))
@@ -663,6 +706,92 @@ def update_request(rid, track, by_id, now, overseerr, discord, channel_id):
         track["done_at"], track["ended"] = now, stage["stage"]
 
 
+# ---- No 4K copy found: a lesser one instead? ----
+#
+# track["instead"] is {"option", "label", "have", "question", "answer"} once there is something to ask, and None when there is not.
+# option: "1080p", or "movie-4k" when only the remux is missing. answer: None until somebody says yes or no.
+
+def open_question(track):
+    return bool(track.get("instead")) and track["instead"]["answer"] is None
+
+
+def question(rid, track):
+    """The message that asks, with its two buttons, which bot.py answers."""
+    i = track["instead"]
+    title = track["title"] + (f" ({track['year']})" if track.get("year") else "")
+    pings = " ".join(f"<@{u}>" for u in track["mentions"])
+    missing, there = ("4K Remux", "a regular 4K copy") if i["option"] == "movie-4k" else ("4K", "one in 1080p")
+    payload = {
+        "content": f"{pings} No {missing} copy of **{title}** was found, but there is {there}. The one in Plex is {i['have']}. "
+                   f"Upgrade to that instead?".strip(),
+        "components": [{"type": 1, "components": [
+            {"type": 2, "style": 1, "label": i["label"], "custom_id": f"instead:yes:{rid}"},
+            {"type": 2, "style": 2, "label": f"Keep looking for {missing}", "custom_id": f"instead:no:{rid}"}]}],
+        "allowed_mentions": {"parse": [], "users": track["mentions"][:100]}}
+    if track.get("message_id"):
+        payload["message_reference"] = {"message_id": track["message_id"], "fail_if_not_exists": False}
+    return payload
+
+
+def close_question(track, discord, channel_id, text):
+    """Takes the buttons away and says what came of it."""
+    i = track["instead"]
+    i["answer"] = i["answer"] or "over"
+    if i.get("question"):
+        try:
+            discord.edit(channel_id, i["question"], {"content": f"**{track['title']}**: {text}", "components": [], "allowed_mentions": {"parse": []}})
+        except Exception as e:
+            log.warning("couldn't close the question about %s: %s", track["title"], e)
+
+
+def lesser(ctx, track):
+    """What to offer for a 4K movie that wasn't found, as track["instead"], or None. Only what is better than the copy in Plex."""
+    media = ctx.overseerr.get(f"/movie/{track['tmdb_id']}").get("mediaInfo") or {}
+    have = ctx.overseerr.movie_file(media, False)
+    commands = ctx.settings["movie_commands"]
+    remux = "movie-4k" in commands and track.get("profile_id") is not None \
+        and track["profile_id"] == (commands.get("movie-ultra-quality") or {}).get("profile_id")
+    if not have or have[1] >= (2160 if remux else 1080):
+        return None  # nothing there to upgrade, or it is as good already
+    lines = ctx.overseerr.lines_on_offer(media, have[1])
+    option = "movie-4k" if remux and 2160 in lines else "1080p" if 1080 in lines else None
+    return option and {"option": option, "label": f"Upgrade to {'4K' if option == 'movie-4k' else option} instead", "have": have[0], "question": None, "answer": None}
+
+
+def look_lower(state, ctx, now):
+    """Looks once for each 4K movie that wasn't found whether there is a lesser copy, and asks about it. One at a time, the
+    newest first, and without STATE_LOCK while the indexers are asked."""
+    with STATE_LOCK:
+        if now - state.get("looked_lower", 0) < LOOK_LOWER_SECONDS:
+            return
+        waiting = [(t["created"], rid) for rid, t in state["tracked"].items()
+                   if t["media_type"] == "movie" and t.get("is4k") and not t["done_at"] and t.get("stage") == "stalled"
+                   and "instead" not in t and t.get("lower_tries", 0) < 3]
+        if not waiting:
+            return
+        rid = max(waiting)[1]
+        track = state["tracked"][rid]
+        state["looked_lower"], track["lower_tries"] = now, track.get("lower_tries", 0) + 1
+    try:
+        found = lesser(ctx, track)
+    except Exception as e:
+        return log.warning("request #%s: looking for a lesser copy failed: %s", rid, e)
+    with STATE_LOCK:
+        if track["done_at"] or track.get("stage") != "stalled":
+            return
+        track["instead"] = found
+        log.info("request #%s: no 4K, %s", rid, f"asking about {found['option']}" if found else "and nothing else that is better")
+        if found:
+            found["question"] = ctx.discord.post(ctx.channel_id, question(rid, track))
+
+
+def not_found(state, tmdb_id):
+    """(rid, record) of the 4K request of a movie that found nothing while something lesser is there, or None."""
+    with STATE_LOCK:
+        return next(((rid, t) for rid, t in state["tracked"].items() if (t["media_type"], t["tmdb_id"]) == ("movie", tmdb_id)
+                     and not t["done_at"] and t.get("instead") and t.get("stage") == "stalled"), None)
+
+
 # The bot thread and the poll loop both change the state; hold this around any change.
 STATE_LOCK = threading.Lock()
 
@@ -688,10 +817,16 @@ def poll_once(state):
                 save_state(state)
             except OSError:
                 log.exception("could not save state")
+    try:
+        look_lower(state, Context(), int(time.time()))
+        with STATE_LOCK:
+            save_state(state)
+    except Exception:
+        log.exception("looking for lesser copies failed")
 
 
-def track_now(state, ctx, req, mentions):
-    """Track a request the bot just made and post its status message straight away."""
+def track_now(state, ctx, req, mentions, message_id=None):
+    """Track a request the bot just made and post its status message straight away, or go on with that message."""
     with STATE_LOCK:
         rid = str(req["id"])
         now = int(time.time())
@@ -699,6 +834,7 @@ def track_now(state, ctx, req, mentions):
             state["tracked"][rid] = new_record(req, ctx.overseerr, now, mentions)
         track = state["tracked"][rid]
         track["mentions"] = sorted(set(track["mentions"]) | set(mentions))
+        track["message_id"] = track["message_id"] or message_id
         update_request(rid, track, {}, now, ctx.overseerr, ctx.discord, ctx.channel_id)
         save_state(state)
         return track.get("message_id")
