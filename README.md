@@ -18,7 +18,7 @@ The Overseerr key needs administrator rights: the bot reads the Radarr and Sonar
 
 Coming from Requestrr? `python import_requestrr.py settings.json config.json` takes over its settings. Stop Requestrr first, because both would answer the same commands.
 
-Optional environment variables: `TV_UPGRADE_PROFILE` (default `HD-1080p`) and `MOVIE_1080_PROFILE` (default `HD`) name the quality profiles used for upgrades. `POLL_SECONDS` defaults to 60.
+Optional environment variables: `TV_UPGRADE_PROFILE` (default `HD-1080p`) and `MOVIE_1080_PROFILE` (default `HD`) name the quality profiles used for upgrades. `TV_4K_PROFILE` (default `4K or 1080p`) is the one for shows in 4K: Reelhound makes it in Sonarr at the first 4K upgrade of a show. Sonarr replaces each episode when its better copy arrives. `POLL_SECONDS` defaults to 60.
 
 ## Connect an app
 

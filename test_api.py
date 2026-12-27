@@ -175,6 +175,11 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((t["state"], t["plexKey"], [o["id"] for o in t["options"]]),
                          ("available", "88", ["1080p", "movie-4k"]))
 
+    async def test_a_film_that_is_4k_already_is_not_offered_it_again(self):
+        self.ovs.media[5] = {"status": 5, "ratingKey": "88"}
+        self.ovs.movie_file = lambda media, is4k: ("WEBDL-2160p", 2160)
+        self.assertEqual((await self.title(5))["options"], [])
+
     async def test_progress(self):
         self.state["tracked"]["71"] = {"media_type": "movie", "tmdb_id": 5, "title": "Film 5",
                                        "created": int(time.time()), "done_at": None, "mentions": []}
@@ -219,6 +224,125 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         url = f"https://127.0.0.1:{runner.addresses[0][1]}/v1/hello"
         async with ClientSession(connector=TCPConnector(ssl=trusted)) as s, s.get(url) as r:
             self.assertEqual((await r.json())["api"], 2)
+
+
+class FakeSonarr:
+    """A show with a season in 480p, one in 1080p and one in 4K, and a special in 480p. Its episodes aren't monitored."""
+    PROFILES = [{"id": 1, "name": "Any", "items": []}, {"id": 4, "name": "HD-1080p", "upgradeAllowed": True, "cutoff": 9, "items": [
+        {"quality": {"id": 2, "name": "DVD", "source": "dvd", "resolution": 480}, "allowed": False},
+        {"id": 1002, "name": "WEB 1080p", "allowed": True, "items": [
+            {"quality": {"id": 3, "name": "WEBDL-1080p", "source": "web", "resolution": 1080}, "allowed": True}]},
+        {"quality": {"id": 16, "name": "HDTV-2160p", "source": "television", "resolution": 2160}, "allowed": False},
+        {"id": 1003, "name": "WEB 2160p", "allowed": False, "items": [
+            {"quality": {"id": 18, "name": "WEBDL-2160p", "source": "web", "resolution": 2160}, "allowed": False}]},
+        {"quality": {"id": 21, "name": "Bluray-2160p Remux", "source": "blurayRaw", "resolution": 2160}, "allowed": False}]}]
+
+    def __init__(self):
+        self.lines = {1: 480, 2: 1080, 3: 2160, 9: 480}
+        self.series = {"id": 7, "title": "Quiet Town", "qualityProfileId": 1, "monitored": False}
+        self.profiles, self.queue, self.sent, self.status = list(self.PROFILES), [], [], "started"
+
+    def http(self, method, url, headers, body=None, timeout=20):
+        path = url.split("/api/v3", 1)[1]
+        if method != "GET":
+            self.sent.append((method, path, body))
+            if path == "/qualityprofile":
+                self.profiles.append(dict(body, id=8))
+                return self.profiles[-1]
+            return {"id": 500 + len(self.sent)}
+        if path.startswith("/series?"):
+            return [dict(self.series)]
+        if path == "/qualityprofile":
+            return self.profiles
+        if path.startswith("/episodefile?"):
+            return [{"id": 10 + e, "quality": {"quality": {"resolution": n}}} for e, n in self.lines.items()]
+        if path.startswith("/episode?"):
+            return [{"id": e, "seasonNumber": 0 if e == 9 else e, "episodeNumber": 1, "episodeFileId": 10 + e, "hasFile": True, "monitored": False}
+                    for e in self.lines] + [{"id": 4, "seasonNumber": 3, "episodeNumber": 2, "episodeFileId": 0, "monitored": True}]
+        if path.startswith("/queue?"):
+            return {"records": self.queue}
+        if path.startswith("/command/"):
+            return {"status": self.status}
+        raise AssertionError(path)
+
+
+class ShowUpgradeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.sonarr, self.state, self.posts = FakeSonarr(), {"tracked": {}}, []
+        details = {"id": 9, "name": "Quiet Town", "firstAirDate": "2011-01-01", "externalIds": {"tvdbId": 70},
+                   "seasons": [{"seasonNumber": n} for n in range(4)],
+                   "mediaInfo": {"status": 5, "serviceId": 0, "externalServiceId": 7,
+                                 "seasons": [{"seasonNumber": n, "status": 5} for n in (1, 2, 3)]}}
+        overseerr = p.Overseerr({"url": "http://x", "api_key": "k"})
+        overseerr.get = lambda path: ([{"id": 0, "is4k": False, "hostname": "h", "port": 1, "apiKey": "k"}]
+                                      if path == "/settings/sonarr" else details)
+        talk = mock.Mock(post=lambda channel, payload: self.posts.append(payload) or "1", edit=lambda *a: self.posts.append(a[2]) or True)
+        ctx = mock.Mock(overseerr=overseerr, discord=talk, channel_id="c", settings={"movie_commands": COMMANDS})
+        for patch in (mock.patch.multiple(p, Context=lambda: ctx, http=self.sonarr.http, save_state=mock.Mock()),):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.api = api.Api(bot, self.state, mock.Mock(allows=lambda header: True))
+        self.client = TestClient(TestServer(self.api.app()))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def title(self):
+        return await (await self.client.get("/v1/title/tv/9")).json()
+
+    async def order(self, option):
+        return (await self.client.post("/v1/title/tv/9", json={"option": option})).status
+
+    async def test_offers_what_is_better_than_the_copies(self):
+        labels = lambda t: [o["label"] for o in t["options"]]
+        self.assertEqual(labels(await self.title()), ["Upgrade to 4K", "Upgrade to 1080p"])
+        self.sonarr.series["qualityProfileId"] = 4  # looked for in 1080p already, which leaves 4K
+        self.assertEqual(labels(await self.title()), ["Upgrade to 4K"])
+        self.sonarr.lines = {1: 2160, 2: 2160, 3: 2160, 9: 480}
+        self.assertEqual(labels(await self.title()), [])
+
+    async def test_4k_is_asked_for_only_where_it_is_missing(self):
+        self.assertEqual(await self.order("tv-4k"), 200)
+        sent = {(m, path): body for m, path, body in self.sonarr.sent}
+        made = sent["POST", "/qualityprofile"]
+        self.assertEqual([i.get("name") or i["quality"]["name"] for i in made["items"] if i["allowed"]], ["WEB 1080p", "HDTV-2160p", "WEB 2160p"])
+        self.assertEqual((made["cutoff"], made["upgradeAllowed"], "id" in made), (16, True, False))
+        self.assertFalse(self.sonarr.PROFILES[1]["items"][2]["allowed"], "the profile it was made from stays as it is")
+        self.assertEqual((sent["PUT", "/series/7"]["qualityProfileId"], sent["PUT", "/series/7"]["monitored"]), (8, True))
+        self.assertEqual(sent["PUT", "/episode/monitor"], {"episodeIds": [1, 2], "monitored": True})
+        self.assertEqual([b["seasonNumber"] for _, path, b in self.sonarr.sent if path == "/command"], [1, 2])
+        t = await self.title()
+        self.assertEqual((t["options"], t["progress"]["stage"], t["progress"]["quality"]), ([], "searching", "4K"))
+        self.assertEqual(await self.order("tv-4k"), 409, "it is on its way")
+
+    async def test_progress_until_every_episode_is_4k(self):
+        await self.order("tv-4k")
+        track = next(iter(self.state["tracked"].values()))
+        track["created"] -= 3600
+        poll = lambda: p.update_request("upgrade-0-7-1", track, {}, int(time.time()), p.Context().overseerr, p.Context().discord, "c")
+        poll()
+        self.assertIn("4K wanted (have 480p and 1080p)", self.posts[-1]["embeds"][0]["description"])
+        self.sonarr.queue = [{"size": 100, "sizeleft": 100, "status": "downloading", "title": "Quiet.Town.S01.1080p.WEB"},
+                             {"size": 100, "sizeleft": 25, "status": "downloading", "title": "Quiet.Town.S01.2160p.WEB-DL.DV"}]
+        x = (await self.title())["progress"]
+        self.assertEqual((x["stage"], x["percent"], x["quality"]), ("downloading", 0.75, "2160p WEB-DL · DV"))
+        self.sonarr.queue, self.sonarr.lines[1] = [], 2160
+        x = (await self.title())["progress"]
+        self.assertEqual((x["stage"], x["quality"]), ("searching", "4K · 1 of 2 episodes done"))
+        self.sonarr.status = "completed"  # and nothing found for the other one
+        self.assertEqual((await self.title())["progress"]["stage"], "stalled")
+        self.sonarr.lines[2] = 2160
+        t = await self.title()
+        self.assertEqual((t["progress"], t["options"]), (None, []))
+        poll()
+        self.assertEqual((track["ended"], track["file_quality"]), ("available", "4K"))
+        self.assertIn("2 of 2 episodes in 4K", self.posts[-1]["embeds"][0]["description"])
+
+    async def test_4k_takes_the_place_of_a_1080p_upgrade(self):
+        self.assertEqual(await self.order("upgrade"), 200)
+        self.assertEqual([o["id"] for o in (await self.title())["options"]], ["tv-4k"])
+        self.assertEqual(await self.order("tv-4k"), 200)
+        self.assertEqual([t.get("ended") for t in self.state["tracked"].values()][-1], None)
+        self.assertEqual(sum(not t["done_at"] for t in self.state["tracked"].values()), 1)
 
 
 class PairCommandTests(unittest.IsolatedAsyncioTestCase):

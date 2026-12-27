@@ -8,6 +8,7 @@
 Settings come from config.json, see config.py.
 """
 import asyncio
+import copy
 import logging
 import os
 import sys
@@ -22,6 +23,7 @@ import config
 import progress as p
 
 TV_UPGRADE_PROFILE = os.environ.get("TV_UPGRADE_PROFILE", "HD-1080p")
+TV_4K_PROFILE = os.environ.get("TV_4K_PROFILE", "4K or 1080p")  # made in Sonarr at the first 4K upgrade, see tv_4k_profile
 MOVIE_1080_PROFILE = os.environ.get("MOVIE_1080_PROFILE", "HD")
 SWEEP_MINUTES = float(os.environ.get("SWEEP_MINUTES", "10"))  # how often to clear junk grabs from Sonarr's queue
 MISSING_GRACE_HOURS =float(os.environ.get("MISSING_GRACE_HOURS", "24"))  # a just-aired episode isn't "missing" yet
@@ -625,6 +627,29 @@ def upgrade_on_offer(ctx, details):
     return profile != TV_UPGRADE_PROFILE and "4K" not in profile
 
 
+def tv_copies(ctx, details):
+    """(Sonarr's series, {episode id: (season, lines of its copy)}) for the episodes that Plex has, without specials.
+    (None, {}) if Sonarr lacks the show."""
+    base, headers, series = sonarr_series(ctx, details)
+    return (series, p.episode_copies(base, headers, series["id"])) if series else (None, {})
+
+
+def tv_upgrades(ctx, details):
+    """{option id: label} of the better copies that can be looked for, for the episodes that Plex has."""
+    series, copies = tv_copies(ctx, details)
+    if not series:
+        return {}
+    options = {}
+    if any(lines < 2160 for _, lines in copies.values()):
+        base, headers = sonarr_api(ctx)
+        profile = next((q["name"] for q in p.http("GET", f"{base}/qualityprofile", headers)
+                        if q["id"] == series["qualityProfileId"]), "")
+        options["tv-4k"] = "Look for 4K again" if profile == TV_4K_PROFILE else "Upgrade to 4K"
+        if any(lines < 1080 for _, lines in copies.values()) and profile != TV_UPGRADE_PROFILE and "4K" not in profile:
+            options["upgrade"] = "Upgrade to " + TV_UPGRADE_PROFILE.removeprefix("HD-")
+    return options
+
+
 async def offer_tv_upgrade(interaction, ctx, details, name):
     """After requesting the missing seasons, offer to upgrade the ones already in Plex (requester only)."""
     try:
@@ -648,6 +673,59 @@ def follow_up(ctx, details, seasons):
     task = asyncio.create_task(after_tv_request(ctx, details, seasons))
     BACKGROUND.add(task)
     task.add_done_callback(BACKGROUND.discard)
+
+
+def tv_4k_profile(base, headers):
+    """Sonarr's TV_4K_PROFILE, made from TV_UPGRADE_PROFILE when it isn't there yet: 4K, and 1080p for the episodes that have
+    no 4K release, so that a running show never waits for one. It is content with any 4K copy, and leaves out remuxes."""
+    profiles = p.http("GET", f"{base}/qualityprofile", headers)
+    if found := next((q for q in profiles if q["name"] == TV_4K_PROFILE), None):
+        return found
+    new = copy.deepcopy(next(q for q in profiles if q["name"] == TV_UPGRADE_PROFILE))
+    del new["id"]
+    new.update(name=TV_4K_PROFILE, upgradeAllowed=True)
+    enough = None
+    for item in new["items"]:  # from the worst to the best; some are groups, such as WEBDL and WEBRip together
+        parts = [i["quality"] for i in item.get("items") or [item]]
+        item["allowed"] = all(q.get("resolution") in (1080, 2160) and not str(q.get("source")).endswith("Raw") for q in parts)
+        for i in item.get("items") or []:
+            i["allowed"] = item["allowed"]
+        if enough is None and item["allowed"] and parts[0]["resolution"] == 2160:
+            enough = item.get("id") or parts[0]["id"]
+    new["cutoff"] = enough
+    log.info("made the Sonarr profile %s", TV_4K_PROFILE)
+    return p.http("POST", f"{base}/qualityprofile", headers, new)
+
+
+def sonarr_upgrade_to(ctx, details, lines):
+    """Look for copies with at least that many lines (1080 or 2160) of the episodes in Plex that have fewer. Sonarr replaces
+    each old copy when the better one is imported. Returns a progress tracking record, see p.upgrade_request."""
+    series, copies = tv_copies(ctx, details)
+    if not series:
+        raise RuntimeError(f"tvdb {(details.get('externalIds') or {}).get('tvdbId')} not in Sonarr")
+    base, headers = sonarr_api(ctx)
+    low = {e: had for e, had in copies.items() if had[1] < lines}
+    profile = (tv_4k_profile(base, headers) if lines == 2160 else
+               next(q for q in p.http("GET", f"{base}/qualityprofile", headers) if q["name"] == TV_UPGRADE_PROFILE))
+    if series["qualityProfileId"] != profile["id"] or not series.get("monitored"):
+        series.update(qualityProfileId=profile["id"], monitored=True)
+        p.http("PUT", f"{base}/series/{series['id']}", headers, series)
+    # Sonarr passes over episodes that aren't monitored, which those of most ended shows are not.
+    p.http("PUT", f"{base}/episode/monitor", headers, {"episodeIds": sorted(low), "monitored": True})
+    seasons = sorted({season for season, _ in low.values()})
+    searches = [p.http("POST", f"{base}/command", headers, {"name": "SeasonSearch", "seriesId": series["id"], "seasonNumber": n})
+                for n in seasons]
+    wanted = "4K" if lines == 2160 else f"{lines}p"
+    log.info("tv upgrade: %s %s -> %s", series["title"], seasons, wanted)
+    server = next(s for s in ctx.overseerr.get("/settings/sonarr") if not s.get("is4k"))
+    record = {"kind": "upgrade", "media_type": "tv", "tmdb_id": details["id"], "is4k": False, "created": int(time.time()),
+              "service_id": server.get("id", 0), "arr_id": series["id"], "target_resolution": lines, "wanted_quality": wanted,
+              "upgrade_from": " and ".join(f"{n}p" if n else "SD" for n in sorted({had for _, had in low.values()})),
+              "episodes": sorted(low), "upgraded": 0, "searches": [s["id"] for s in searches if s and s.get("id")],
+              "mentions": [], "requested_by": None, "season_label": p.season_label(seasons), "message_id": None,
+              "digest": None, "done_at": None}
+    record.update(ctx.overseerr.details("tv", details["id"]))
+    return record
 
 
 def sonarr_upgrade(ctx, details):

@@ -329,7 +329,9 @@ class Api:
                     found = None
                 if bot.wants_1080_offer(found):
                     options["1080p"] = "Upgrade to 1080p"
-                options.update({n: UPGRADES.get(n, n) for n, c in commands.items() if c["is_4k"]})
+                has_4k = bool(found and found[1] >= 2160)  # the main Radarr may take 4K too: then only a remux is better
+                options.update({n: UPGRADES.get(n, n) for n, c in commands.items() if c["is_4k"]
+                                and not (has_4k and (n == "movie-4k" or "remux" in found[0].lower()))})
         else:
             action, seasons = bot.tv_action(details)
             if action == "request":
@@ -337,8 +339,10 @@ class Api:
                 options["tv"] = "Download" if len(seasons) == len(real) else "Download " + p.season_label(seasons).lower()
             elif bot.find_gaps(ctx, details)[0]:
                 options["missing"] = "Get missing episodes"
-            if action != "request" and bot.upgrade_on_offer(ctx, details):
-                options["upgrade"] = "Upgrade to " + bot.TV_UPGRADE_PROFILE
+            options.update(bot.tv_upgrades(ctx, details))
+            for target, option in ((2160, "tv-4k"), (1080, "upgrade")):  # not while that is on its way
+                if self.upgrading(number, target):
+                    options.pop(option, None)
         state = state_of(media)
         if state == "requested" and bot.is_stale(media):
             state = "none"
@@ -383,10 +387,22 @@ class Api:
                 p.track_now(self.state, ctx, req, [])
         elif option == "missing":
             bot.fetch_missing(ctx, details)
-        elif option == "upgrade":
-            bot.sonarr_upgrade(ctx, details)
+        elif option in ("upgrade", "tv-4k"):
+            p.track_upgrade(self.state, ctx, bot.sonarr_upgrade_to(ctx, details, 2160 if option == "tv-4k" else 1080))
 
     # ---- Progress ----
+
+    def upgrading(self, number, target):
+        """Whether better copies of a show's episodes are being looked for or fetched, of at least that many lines."""
+        with p.STATE_LOCK:
+            return any(t.get("kind") == "upgrade" and (t["media_type"], t["tmdb_id"]) == ("tv", number) and not t["done_at"]
+                       and t["target_resolution"] >= target for t in self.state["tracked"].values())
+
+    @staticmethod
+    def quality(track):
+        """Such as "2160p WEB-DL · DV", and for the episodes of a show how many have it by now."""
+        found = track.get("release_quality") or track.get("wanted_quality")
+        return f"{found} · {track['upgraded']} of {len(track['episodes'])} episodes done" if track.get("upgraded") else found
 
     def active(self, ctx, only=None):
         """Where every open request stands now, or those of one title."""
@@ -405,7 +421,7 @@ class Api:
             out.append({"type": track["media_type"], "id": track["tmdb_id"], "title": track["title"],
                         "year": track.get("year") or "", "poster": track.get("poster"), "stage": stage["stage"],
                         "queue": stage.get("queue_state"), "percent": stage.get("percent"), "eta": stage.get("eta"),
-                        "quality": track.get("release_quality") or track.get("wanted_quality")})
+                        "quality": self.quality(track)})
         return out
 
     def finished(self, ctx, now=None):

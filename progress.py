@@ -259,6 +259,9 @@ def render(track, stage):
     else:
         lines.append("⬜ Download")
 
+    if track.get("episodes"):
+        lines.append(f"⬆️ {track.get('upgraded', 0)} of {len(track['episodes'])} episodes in {track['wanted_quality']}")
+
     plex = stage.get("plex_url")
 
     def linked(text):
@@ -326,6 +329,15 @@ def http(method, url, headers, body=None, timeout=20):
         raise HttpError(e.code, e.read().decode(errors="replace")) from None
 
 
+def episode_copies(base, headers, series_id):
+    """{episode id: (season, lines of its copy)} for the episodes that Sonarr has files of, without specials."""
+    lines = {f["id"]: ((f.get("quality") or {}).get("quality") or {}).get("resolution") or 0
+             for f in http("GET", f"{base}/episodefile?seriesId={series_id}", headers)}
+    return {e["id"]: (e["seasonNumber"], lines[e["episodeFileId"]])
+            for e in http("GET", f"{base}/episode?seriesId={series_id}", headers)
+            if e["seasonNumber"] > 0 and e.get("episodeFileId") in lines}
+
+
 class Overseerr:
     def __init__(self, cfg):
         self.base = cfg["url"].rstrip("/") + "/api/v1"
@@ -391,6 +403,23 @@ class Overseerr:
         base, headers, movie_id = found
         quality = ((http("GET", f"{base}/movie/{movie_id}", headers).get("movieFile") or {}).get("quality") or {}).get("quality")
         return (quality["name"], quality.get("resolution") or 0) if quality else None
+
+    def episode_copies(self, media):
+        """See episode_copies; {} if Sonarr can't be asked about the show."""
+        found = self.arr("sonarr", media, False)
+        return episode_copies(*found) if found else {}
+
+    def still_searching(self, media, commands):
+        """Whether Sonarr still works on one of these searches. It forgets old ones, which are over then."""
+        found = self.arr("sonarr", media, False)
+        for number in commands if found else ():
+            try:
+                if http("GET", f"{found[0]}/command/{number}", found[1]).get("status") in ("queued", "started"):
+                    return True
+            except HttpError as e:
+                if e.status != 404:
+                    raise
+        return False
 
     def movie_file_quality(self, media, is4k):
         """Quality of the file Radarr has for this movie, e.g. 'Bluray-2160p', or None."""
@@ -535,10 +564,18 @@ def poll(state, now, overseerr, discord, channel_id):
 
 
 def upgrade_request(track, overseerr):
-    """An in-place Radarr upgrade has no Overseerr request; stand one in so compute() can track it.
+    """An in-place upgrade has no Overseerr request; stand one in so compute() can track it.
 
-    It counts as in Plex once Radarr's file reaches the target resolution.
+    It counts as in Plex once Radarr's file, or Sonarr's of every episode, reaches the target resolution.
     """
+    if track["media_type"] == "tv":
+        media = {"mediaType": "tv", "serviceId": track["service_id"], "externalServiceId": track["arr_id"], "downloadStatus": []}
+        copies = overseerr.episode_copies(media)
+        track["upgraded"] = sum(copies.get(e, (0, 0))[1] >= track["target_resolution"] for e in track["episodes"])
+        if track["upgraded"] == len(track["episodes"]):
+            media["status"] = MEDIA_AVAILABLE
+            track["file_quality"] = track["wanted_quality"]
+        return {"status": REQ_APPROVED, "is4k": False, "media": media}
     media = {"mediaType": "movie", "serviceId": track["service_id"], "externalServiceId": track["arr_id"],
              "downloadStatus": []}
     found = overseerr.movie_file(media, False)
@@ -567,9 +604,15 @@ def stage_of(rid, track, by_id, now, overseerr):
             live = None
             log.warning("request #%s: arr queue lookup failed, using Overseerr's: %s", rid, e)
         if live is not None:
+            if track.get("target_resolution") == 2160:  # what else comes for the show is not the upgrade
+                live = [i for i in live if (release_quality(i.get("title")) or "").startswith("2160p")]
             req = dict(req, media=dict(req["media"], **{"downloadStatus4k" if is4k else "downloadStatus": live}))
 
     stage = compute(req, track, now)
+    if track.get("episodes") and stage["stage"] in ("searching", "importing", "stalled") and not req["media"]["downloadStatus"]:
+        # Nothing is coming in. Once the searches are over, and what they found had time to get into the queue, there is no better copy yet of what is left. Sonarr keeps looking.
+        looking = now - track["created"] < 180 or overseerr.still_searching(req["media"], track.get("searches") or [])
+        stage = dict(stage, stage="searching" if looking else "stalled", hours=int((now - track["created"]) // 3600))
     if stage["stage"] == "importing" and track["media_type"] == "movie" and req is not None:
         # Overseerr only notices a new *version* of a movie Plex already had (4K beside HD) in its nightly
         # full scan. Radarr having the file is enough: the remux-fix hook has Plex scan it within a minute.
@@ -662,8 +705,13 @@ def track_now(state, ctx, req, mentions):
 
 
 def track_upgrade(state, ctx, record):
-    """Track an in-place Radarr upgrade the bot just started and post its status message straight away."""
+    """Track an in-place upgrade the bot just started and post its status message straight away. It takes the place of an
+    earlier one of the same title."""
     with STATE_LOCK:
+        for old in state["tracked"].values():
+            if old.get("kind") == "upgrade" and not old["done_at"] \
+                    and (old["media_type"], old["tmdb_id"]) == (record["media_type"], record["tmdb_id"]):
+                old["done_at"], old["ended"] = int(time.time()), "replaced"
         rid = f"upgrade-{record['service_id']}-{record['arr_id']}-{int(time.time())}"
         state["tracked"][rid] = record
         update_request(rid, record, {}, int(time.time()), ctx.overseerr, ctx.discord, ctx.channel_id)
