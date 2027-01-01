@@ -4,6 +4,8 @@ Off unless API_PORT is set. Only the home network may use it, unless API_ACCESS=
 certificate made on first use. An app pairs once with the code that /pair shows in Discord, and gets a token of its own.
 The last four digits of that code come from the certificate, so the app knows it found this bot and nothing in between
 before it sends the rest. Wrong codes from one address soon stop it from pairing for a while; tokens are too long to guess.
+An app paired like that can let the people of its VibeCast server in, each with a pass for one device, and take it back from
+one person. Those who came with a pass can do all the rest, but let nobody else in.
 The keys of Overseerr, Sonarr and Radarr never leave the bot.
 """
 import asyncio
@@ -25,6 +27,7 @@ import progress as p
 
 log = logging.getLogger("api")
 CODE_SECONDS, CODE_TRIES = 300, 5
+PASS_SECONDS, MOST_PASSES = 300, 50
 FAIL_LIMIT, FAIL_SECONDS = 10, 900  # wrong codes from one address before it may not pair for a while, and how long
 CACHE_SECONDS = 600
 LABELS = {"movie": "Download", "movie-4k": "Download in 4K", "movie-ultra-quality": "Download 4K Remux"}
@@ -54,7 +57,7 @@ class Devices:
             self.known = {}
         self.code = None  # (code, expires, tries left)
         self.check = ""  # four digits from the certificate, see check_digits
-
+        self.passes = {}  # hash: {person, device, name, until}. Only in memory: a restart makes them worthless.
 
     def save(self):
         with os.fdopen(os.open(self.path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -88,12 +91,50 @@ class Devices:
         self.save()
         return token
 
-    def allows(self, header):
+    def who(self, header):
+        """What is known of the app that asks, or None."""
         scheme, _, token = header.partition(" ")
-        return scheme == "Bearer" and hashed(token) in self.known
+        return self.known.get(hashed(token)) if scheme == "Bearer" else None
+
+    def new_pass(self, person, device, name, now=None):
+        """Lets one device of one person in, once and for a short time. A new one for the same device replaces the last.
+        None when too many wait."""
+        now = now or time.time()
+        self.passes = {h: w for h, w in self.passes.items()
+                       if w["until"] > now and (w["person"], w["device"]) != (person, device)}
+        if len(self.passes) >= MOST_PASSES:
+            return None
+        made = secrets.token_urlsafe(32)
+        self.passes[hashed(made)] = {"person": person, "device": device, "name": name[:60], "until": now + PASS_SECONDS}
+        return made
+
+    def enter(self, given, now=None):
+        """A token for whoever brings a pass, or None. The device's token from before is worth nothing then."""
+        now = now or time.time()
+        found = self.passes.pop(hashed(given), None)
+        if not found or found["until"] < now:
+            return None
+        token = secrets.token_urlsafe(32)
+        self.known = {h: d for h, d in self.known.items()
+                      if (d.get("person"), d.get("device")) != (found["person"], found["device"])}
+        self.known[hashed(token)] = {"name": found["name"], "paired": int(now), "person": found["person"],
+                                     "device": found["device"]}
+        self.save()
+        return token
+
+    def remove(self, person, device=None):
+        """Takes everything back from a person, or from one device of theirs. Gives how many apps that were."""
+        def theirs(d):
+            return d.get("person") == person and device in (None, d.get("device"))
+        self.passes = {h: w for h, w in self.passes.items() if not theirs(w)}
+        left = {h: d for h, d in self.known.items() if not theirs(d)}
+        count, self.known = len(self.known) - len(left), left
+        if count:
+            self.save()
+        return count
 
     def forget_all(self):
-        count, self.known = len(self.known), {}
+        count, self.known, self.passes = len(self.known), {}, {}
         self.save()
         return count
 
@@ -174,9 +215,12 @@ class Api:
                 return web.json_response({"error": "Only for the home network"}, status=403)
             if request.path == "/v1/pair" and self.locked(request.remote):
                 return web.json_response({"error": "Too many wrong codes. Try again later."}, status=429)
-            if (request.path not in ("/v1/hello", "/v1/pair")
-                    and not self.devices.allows(request.headers.get("Authorization", ""))):
-                return web.json_response({"error": "Not paired"}, status=401)
+            if request.path not in ("/v1/hello", "/v1/pair"):
+                who = self.devices.who(request.headers.get("Authorization", ""))
+                if who is None:
+                    return web.json_response({"error": "Not paired"}, status=401)
+                if request.path.startswith("/v1/people") and "person" in who:
+                    return web.json_response({"error": "Only an app that was paired with /pair can do this"}, status=403)
             try:
                 return await handler(request)
             except (p.HttpError, OSError) as e:
@@ -189,6 +233,7 @@ class Api:
             web.post("/v1/recommend", self.recommend), web.get("/v1/progress", self.progress),
             web.get(r"/v1/title/{type:movie|tv}/{id:\d+}", self.title),
             web.post(r"/v1/title/{type:movie|tv}/{id:\d+}", self.act), web.get("/v1/info", self.info),
+            web.post("/v1/people/pass", self.let_in), web.post("/v1/people/remove", self.let_go),
         ])
         return app
 
@@ -213,20 +258,46 @@ class Api:
 
     async def hello(self, request):
         # The name stays as it was, which apps already look for.
-        return web.json_response({"name": "overseerr-discord-bot", "product": "Reelhound", "api": 2})
+        return web.json_response({"name": "overseerr-discord-bot", "product": "Reelhound", "api": 3})
 
     async def info(self, request):
-        """Where a paired app can reach the bot from outside the home network."""
-        return web.json_response({"addresses": self.public})
+        """Where a paired app can reach the bot from outside the home network, and whether it can let people in."""
+        who = self.devices.who(request.headers.get("Authorization", ""))
+        return web.json_response({"addresses": self.public, "gives": "person" not in who})
 
     async def pair(self, request):
         body = await self.body(request)
-        token = self.devices.pair(str(body.get("code") or ""), str(body.get("name") or "App"))
+        token = (self.devices.enter(str(body["pass"])) if body.get("pass")
+                 else self.devices.pair(str(body.get("code") or ""), str(body.get("name") or "App")))
         if not token:
             self.fail(request.remote)
             return web.json_response({"error": "Wrong or expired code"}, status=403)
         log.info("paired with a new app")
         return web.json_response({"token": token, "addresses": self.public})
+
+    # ---- People of a VibeCast server, whom its owner lets in ----
+
+    @staticmethod
+    def called(body, name, needed=True):
+        said = body.get(name)
+        if said is None and not needed:
+            return None
+        if not isinstance(said, str) or not 0 < len(said) <= 100:
+            raise web.HTTPBadRequest()
+        return said
+
+    async def let_in(self, request):
+        body = await self.body(request)
+        made = self.devices.new_pass(self.called(body, "person"), self.called(body, "device"), str(body.get("name") or "App"))
+        if not made:
+            return web.json_response({"error": "Too many passes are waiting"}, status=409)
+        return web.json_response({"pass": made, "seconds": PASS_SECONDS, "addresses": self.public})
+
+    async def let_go(self, request):
+        body = await self.body(request)
+        count = self.devices.remove(self.called(body, "person"), self.called(body, "device", False))
+        log.info("disconnected %d apps of one person", count)
+        return web.json_response({"removed": count})
 
     @staticmethod
     async def body(request):

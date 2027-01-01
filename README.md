@@ -29,7 +29,7 @@ Apps such as [VibeCast](https://github.com/channelcat2/VibeCast) can browse, req
 2. In Discord, use `/pair`. It needs the Administrator permission.
 3. In the app, choose to connect Reelhound and enter the 12-digit code.
 
-You don't type an address. VibeCast looks for Reelhound next to your Plex server and on the home network, also through a VPN, and the code tells it which one it found. The last four digits come from Reelhound's own certificate, so the app knows it is talking to your Reelhound and nothing in between before it sends the rest. After that, every app has a token of its own, and `/unpair` disconnects them all. Apps never see the keys of Overseerr, Sonarr or Radarr.
+You don't type an address. VibeCast looks for Reelhound next to your Plex server and on the home network, also through a VPN, and the code tells it which one it found. The last four digits come from Reelhound's own certificate, so the app knows it is talking to your Reelhound and nothing in between before it sends the rest. After that, every app has a token of its own, and `/unpair` disconnects them all. The owner of a VibeCast server can also let the people on it in from VibeCast, without a code. Each of their devices gets a pass that works once, for 5 minutes, and a token of its own, which the owner can take back from one person. Those devices can't let others in. Apps never see the keys of Overseerr, Sonarr or Radarr.
 
 ### From outside the home network
 

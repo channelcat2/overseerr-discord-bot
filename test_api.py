@@ -94,6 +94,76 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         with open(self.devices.path) as f:
             self.assertNotIn(token, f.read())
 
+    async def let_in(self, person="s/1", device="d1", auth=None):
+        r = await self.client.post("/v1/people/pass", headers=auth or self.auth,
+                                   json={"person": person, "device": device, "name": "Living room"})
+        return r.status, await r.json()
+
+    async def enter(self, given):
+        r = await self.client.post("/v1/pair", json={"pass": given})
+        return {"Authorization": "Bearer " + (await r.json())["token"]} if r.status == 200 else r.status
+
+    async def home(self, auth):
+        return (await self.client.get("/v1/home", headers=auth)).status
+
+    async def test_a_pass_lets_one_device_in_once(self):
+        status, answer = await self.let_in()
+        self.assertEqual((status, answer["seconds"]), (200, api.PASS_SECONDS))
+        theirs = await self.enter(answer["pass"])
+        self.assertEqual(await self.home(theirs), 200)
+        self.assertEqual(await self.enter(answer["pass"]), 403, "works once")
+        with open(self.devices.path) as f:
+            kept = f.read()
+        self.assertNotIn(answer["pass"], kept)
+        self.assertNotIn(theirs["Authorization"][7:], kept)
+
+    async def test_a_pass_runs_out(self):
+        late = self.devices.new_pass("s/1", "d1", "x", now=1000)
+        self.assertIsNone(self.devices.enter(late, now=1000 + api.PASS_SECONDS + 1))
+        self.assertIsNone(self.devices.enter(late, now=1001), "and is gone after that")
+
+    async def test_whoever_came_with_a_pass_lets_nobody_in(self):
+        theirs = await self.enter((await self.let_in())[1]["pass"])
+        self.assertEqual((await self.let_in("s/2", "d2", theirs))[0], 403)
+        r = await self.client.post("/v1/people/remove", headers=theirs, json={"person": "s/1"})
+        self.assertEqual(r.status, 403)
+        self.assertEqual((await self.client.post("/v1/people/pass", json={"person": "a", "device": "b"})).status, 401)
+        for auth, gives in ((self.auth, True), (theirs, False)):
+            self.assertEqual((await (await self.client.get("/v1/info", headers=auth)).json())["gives"], gives)
+
+    async def test_access_is_taken_back_from_one_person_or_device(self):
+        one, two = await self.enter((await self.let_in())[1]["pass"]), await self.enter((await self.let_in(device="d2"))[1]["pass"])
+        other = await self.enter((await self.let_in("s/2", "d3"))[1]["pass"])
+        waiting = (await self.let_in(device="d4"))[1]["pass"]
+
+        async def remove(**who):
+            r = await self.client.post("/v1/people/remove", headers=self.auth, json=who)
+            return r.status, (await r.json()).get("removed") if r.status == 200 else None
+        self.assertEqual(await remove(person="s/1", device="d1"), (200, 1))
+        self.assertEqual([await self.home(a) for a in (one, two, other)], [401, 200, 200])
+        self.assertEqual(await remove(person="s/1"), (200, 1))
+        self.assertEqual([await self.home(a) for a in (two, other, self.auth)], [401, 200, 200])
+        self.assertEqual(await self.enter(waiting), 403, "a pass that waits is taken back too")
+        self.assertEqual(await remove(person="s/1"), (200, 0))
+        self.assertEqual((await remove(person=None))[0], 400, "never everybody, and never those of /pair")
+        self.assertEqual(await self.home(self.auth), 200)
+
+    async def test_a_device_that_comes_again_has_one_token(self):
+        first = await self.enter((await self.let_in())[1]["pass"])
+        second = await self.enter((await self.let_in())[1]["pass"])
+        self.assertEqual([await self.home(a) for a in (first, second)], [401, 200])
+
+    async def test_wrong_passes_stop_an_address_too(self):
+        for _ in range(api.FAIL_LIMIT):
+            self.assertEqual(await self.enter("x"), 403)
+        self.assertEqual(await self.enter((await self.let_in())[1]["pass"]), 429)
+
+    async def test_only_so_many_passes_wait(self):
+        for i in range(api.MOST_PASSES):
+            self.assertEqual((await self.let_in(device=str(i)))[0], 200)
+        self.assertEqual((await self.let_in(device="more"))[0], 409)
+        self.assertEqual((await self.let_in(device="1"))[0], 200, "another one for the same device takes its place")
+
     async def test_code_expires_and_runs_out_of_tries(self):
         code = self.devices.new_code(now=1000)
         self.assertIsNone(self.devices.pair(code, "a", now=1000 + api.CODE_SECONDS + 1))
@@ -143,7 +213,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.get("/v1/hello")).status, status)
                 if status == 200:
                     info = await (await client.get("/v1/info", headers=self.auth)).json()
-                    self.assertEqual(info, {"addresses": ["reelhound.example.com:30052"]})
+                    self.assertEqual(info, {"addresses": ["reelhound.example.com:30052"], "gives": True})
                     self.assertEqual((await client.get("/v1/info")).status, 401)
             await client.close()
 
@@ -223,7 +293,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         trusted.check_hostname = False
         url = f"https://127.0.0.1:{runner.addresses[0][1]}/v1/hello"
         async with ClientSession(connector=TCPConnector(ssl=trusted)) as s, s.get(url) as r:
-            self.assertEqual((await r.json())["api"], 2)
+            self.assertEqual((await r.json())["api"], 3)
 
 
 class FakeSonarr:
